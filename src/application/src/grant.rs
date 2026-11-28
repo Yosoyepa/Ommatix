@@ -1,5 +1,6 @@
 //! A grant: limits a client holds over the policy-shaped part of the local policy, its delivery
-//! budget and its term, and the meet that applies them (ADR-0040, decisions 1 and 2).
+//! budget, its term and the action kinds it allows, and the meet that applies them (ADR-0040,
+//! decisions 1 and 2).
 //!
 //! A grant never widens the operator's policy. The policy the engine acts under for a client
 //! is [`Grant::narrow`] of the local policy, and a meet is never above either operand: an
@@ -10,11 +11,12 @@
 //! store that wraps the operator's store, into which the caller serving one client installs
 //! that client's grant for the length of the call.
 //!
-//! A grant's delivery budget and term are not part of the policy: [`Grant::narrow`] ignores them.
-//! [`GrantLedger`] keeps, for one connected client, the count of its results that reported input
-//! and the ceilings of its budget and term, and says what the client may still do at a call
-//! (ADR-0040, decisions 2, 6 and 11; proposed). The broker of the MCP adapter keeps one ledger per
-//! client and checks both limits under its one lock at each call's entry.
+//! A grant's delivery budget, term and action kinds are not part of the policy: [`Grant::narrow`]
+//! ignores them. [`GrantLedger`] keeps, for one connected client, the count of its results that
+//! reported input and the ceilings of its budget, its term and its action kinds, and says what the
+//! client may still do at a call (ADR-0040, decisions 2, 6 and 11; proposed). The broker of the
+//! MCP adapter keeps one ledger per client and checks the three limits under its one lock at the
+//! entry of each tool call.
 //!
 //! No clock, no I/O, no serialisation: the caller passes the instant in. The broker of the MCP
 //! adapter (ADR-0040, proposed) installs each client's grant through [`GrantedPolicy`] for the
@@ -24,16 +26,18 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, Mutex, MutexGuard, PoisonError};
 use std::time::Duration;
 
-use crate::contract::ActionResult;
+use crate::contract::{ActionKindName, ActionResult};
 use crate::ports::{LocalPolicy, PolicyStore, WindowPin};
 
 /// What a client may do within the local policy (ADR-0040, decision 2): the policy-shaped
 /// limits (applications, window classes, a window pin, live input and the reading of values),
-/// and two limits the broker keeps outside the policy, a delivery budget and a term.
+/// and three limits the broker keeps outside the policy, a delivery budget, a term and the
+/// action kinds.
 ///
-/// The default grant allows nothing: no application, no live input, no values; its budget and
-/// term are `None`, no limit, as an absent key of the grants file is. Collections are ordered, so
-/// two grants that allow the same things compare equal whatever the order they were built in.
+/// The default grant allows nothing: no application, no live input, no values; its budget, term
+/// and action kinds are `None`, no limit, as an absent key of the grants file is. Collections are
+/// ordered, so two grants that allow the same things compare equal whatever the order they were
+/// built in.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Grant {
     /// The applications the grant allows, compared as exact strings, as the action gate does.
@@ -54,6 +58,10 @@ pub struct Grant {
     /// The duration from admission used at a tool call's entry. None supplies no term.
     /// The broker enforces this limit without rechecking an action already admitted.
     pub term: Option<Duration>,
+    /// The action kinds the client may ask for, live or as a dry run. None supplies no limit,
+    /// and Some of the empty set allows no kind. The broker enforces this limit at the entry of
+    /// the tool call.
+    pub action_kinds: Option<BTreeSet<ActionKindName>>,
 }
 
 impl Grant {
@@ -73,8 +81,9 @@ impl Grant {
     /// - `stopped` is copied from the policy: the operator's stop is not part of a grant, so
     ///   a grant can neither set nor clear it.
     ///
-    /// The delivery budget and the term play no part here: two grants that differ only in them
-    /// narrow every policy to the same policy. The broker enforces them ([`GrantLedger`]).
+    /// The delivery budget, the term and the action kinds play no part here: two grants that
+    /// differ only in them narrow every policy to the same policy. The broker enforces them
+    /// ([`GrantLedger`]).
     #[must_use]
     pub fn narrow(&self, policy: &LocalPolicy) -> LocalPolicy {
         let allowed_applications: BTreeSet<&String> = policy
@@ -107,7 +116,8 @@ impl Grant {
     /// decision 1), under the same rules as [`Grant::narrow`]. It is commutative,
     /// associative and idempotent, and narrowing a policy by one grant and then by the other
     /// gives the same policy as narrowing it by their meet. The delivery budget and the term are
-    /// each the smaller of the two sides, `None` (no limit) being the identity.
+    /// each the smaller of the two sides, and the action kinds are the kinds both sides allow,
+    /// `None` (no limit) being the identity of each.
     #[must_use]
     pub fn meet(&self, other: &Grant) -> Grant {
         let mut window_classes = BTreeMap::new();
@@ -136,20 +146,22 @@ impl Grant {
             read_values: self.read_values && other.read_values,
             delivery_budget: meet_limits(self.delivery_budget, other.delivery_budget),
             term: meet_limits(self.term, other.term),
+            action_kinds: meet_sets(self.action_kinds.as_ref(), other.action_kinds.as_ref()),
         }
     }
 }
 
-/// One connected client's account of its grant's delivery budget and term (ADR-0040, decisions
-/// 2, 6 and 11; proposed): what it has spent, and the ceilings of both limits. Pure: the caller
-/// passes the instant in, as to [`LeaseTable`](crate::LeaseTable).
+/// One connected client's account of its grant's delivery budget, term and action kinds
+/// (ADR-0040, decisions 2, 6 and 11; proposed): what it has spent, and the ceilings of the three
+/// limits. Pure: the caller passes the instant in, as to [`LeaseTable`](crate::LeaseTable).
 ///
 /// - The term runs from `admitted_at`, the client's admission, whether or not a grant was read
 ///   then, and it has ended once the instant reaches `admitted_at + term`. A sum that cannot be
 ///   represented is an ended term (fail closed).
 /// - Each ceiling is the meet of every value read for the client so far ([`GrantLedger::read`]),
 ///   `None` (no limit) being the identity: a later read can lower it, never raise it. Before the
-///   first read there is no ceiling.
+///   first read there is no ceiling. For the action kinds the meet is the intersection: a kind
+///   stays allowed only while every set read so far lists it.
 /// - The count grows by one for every result passed to [`GrantLedger::record`] that reported
 ///   input ([`ActionResult::reported_input`]), from admission and whether or not a ceiling exists
 ///   yet, and it never decreases. It saturates, and a saturated count is at least every budget.
@@ -159,6 +171,7 @@ pub struct GrantLedger {
     spent: u64,
     budget: Option<u32>,
     term: Option<Duration>,
+    kinds: Option<BTreeSet<ActionKindName>>,
 }
 
 impl GrantLedger {
@@ -169,14 +182,24 @@ impl GrantLedger {
             spent: 0,
             budget: None,
             term: None,
+            kinds: None,
         }
     }
 
-    /// Reads the budget and term of the grant listed for the client now: each ceiling becomes
-    /// the meet of the stored ceiling and the value read.
+    /// Reads the budget, term and action kinds of the grant listed for the client now: each
+    /// ceiling becomes the meet of the stored ceiling and the value read.
     pub fn read(&mut self, grant: &Grant) {
         self.budget = meet_limits(self.budget, grant.delivery_budget);
         self.term = meet_limits(self.term, grant.term);
+        self.kinds = meet_sets(self.kinds.as_ref(), grant.action_kinds.as_ref());
+    }
+
+    /// Whether the kinds ceiling allows `kind`: true before any set was read, otherwise true
+    /// only when every set read so far lists `kind`.
+    pub fn allows_kind(&self, kind: ActionKindName) -> bool {
+        self.kinds
+            .as_ref()
+            .is_none_or(|kinds| kinds.contains(&kind))
     }
 
     /// Whether the term has ended at `now`: a term ceiling exists and `now` has reached the
@@ -336,6 +359,18 @@ fn meet_limits<T: Ord>(first: Option<T>, second: Option<T>) -> Option<T> {
     }
 }
 
+/// The members both sets have, `None` (no limit) being the identity.
+fn meet_sets<T: Ord + Clone>(
+    first: Option<&BTreeSet<T>>,
+    second: Option<&BTreeSet<T>>,
+) -> Option<BTreeSet<T>> {
+    match (first, second) {
+        (Some(first), Some(second)) => Some(first.intersection(second).cloned().collect()),
+        (Some(only), None) | (None, Some(only)) => Some(only.clone()),
+        (None, None) => None,
+    }
+}
+
 /// The pin of two sides: one pin gives that pin, two equal pins give it, and two different
 /// pins give `Unset`, so that no live input goes anywhere (ADR-0020, ADR-0040).
 fn meet_pins(first: Option<WindowPin>, second: Option<WindowPin>) -> Option<WindowPin> {
@@ -446,7 +481,36 @@ mod tests {
             read_values: rng.chance(2, 3),
             delivery_budget: rng.limit(),
             term: rng.term(),
+            // Drawn apart, in `kinded`, so that the earlier tests keep their generated cases.
+            action_kinds: None,
         }
+    }
+
+    /// No kinds limit, or one of the eight sets of kinds: empty, each singleton, each pair, all
+    /// three.
+    fn kinds(rng: &mut Rng) -> Option<BTreeSet<ActionKindName>> {
+        let pick = rng.below(9);
+        let set = pick.checked_sub(1)?;
+        Some(
+            ActionKindName::ALL
+                .into_iter()
+                .enumerate()
+                .filter(|(bit, _)| set & (1 << bit) != 0)
+                .map(|(_, kind)| kind)
+                .collect(),
+        )
+    }
+
+    /// A generated grant with a generated kinds limit.
+    fn kinded(rng: &mut Rng) -> Grant {
+        let mut grant = grant(rng);
+        grant.action_kinds = kinds(rng);
+        grant
+    }
+
+    /// Whether a kinds limit allows `kind`, `None` allowing every kind.
+    fn kind_allowed(kinds: Option<&BTreeSet<ActionKindName>>, kind: ActionKindName) -> bool {
+        kinds.is_none_or(|kinds| kinds.contains(&kind))
     }
 
     /// The grant read as a policy that is not stopped: what the grant alone permits, asked
@@ -1031,6 +1095,7 @@ mod tests {
             spent: u64::MAX - 1,
             budget: None,
             term: None,
+            kinds: None,
         };
         ledger.record(&result(ActionStatus::InputDelivered, true));
         ledger.record(&result(ActionStatus::InputDelivered, true));
@@ -1066,6 +1131,195 @@ mod tests {
             None,
             "an ended term is the default grant"
         );
+    }
+
+    // ---- UT-94: the meet of action kinds ----
+
+    #[test]
+    fn ut_94_the_generator_reaches_no_limit_the_empty_set_each_singleton_each_pair_and_all_three() {
+        let mut rng = Rng(0x0040_0094);
+        let mut reached = BTreeSet::new();
+        for _ in 0..CASES {
+            reached.insert(kinded(&mut rng).action_kinds);
+        }
+        // None and the 2^3 subsets.
+        assert_eq!(reached.len(), 9, "{reached:?}");
+        assert!(reached.contains(&None));
+        assert!(reached.contains(&Some(BTreeSet::new())));
+        assert!(reached.contains(&Some(ActionKindName::ALL.into_iter().collect())));
+    }
+
+    #[test]
+    fn ut_94_the_meet_of_kinds_is_what_both_sides_allow_with_no_limit_as_identity() {
+        let mut rng = Rng(0x0040_0095);
+        // Per kind, the pairs (first allows, second allows) the generated cases gave.
+        let mut seen: BTreeMap<ActionKindName, BTreeSet<(bool, bool)>> = BTreeMap::new();
+        for case in 0..CASES {
+            let (a, b) = (kinded(&mut rng), kinded(&mut rng));
+            let met = a.meet(&b);
+            for kind in ActionKindName::ALL {
+                let (first, second) = (
+                    kind_allowed(a.action_kinds.as_ref(), kind),
+                    kind_allowed(b.action_kinds.as_ref(), kind),
+                );
+                assert_eq!(
+                    kind_allowed(met.action_kinds.as_ref(), kind),
+                    first && second,
+                    "case {case}, {kind:?}: {a:?} {b:?}"
+                );
+                seen.entry(kind).or_default().insert((first, second));
+            }
+            // The meet's set is never above either side.
+            for side in [&a, &b] {
+                if let Some(side_kinds) = &side.action_kinds {
+                    let met_kinds = met.action_kinds.as_ref().expect("a side with a limit");
+                    assert!(met_kinds.is_subset(side_kinds), "case {case}");
+                }
+            }
+            assert_eq!(
+                met.action_kinds.is_none(),
+                a.action_kinds.is_none() && b.action_kinds.is_none(),
+                "case {case}"
+            );
+            // No limit is the identity, on either side and with the default grant.
+            let unlimited = Grant {
+                action_kinds: None,
+                ..b.clone()
+            };
+            assert_eq!(
+                a.meet(&unlimited).action_kinds,
+                a.action_kinds,
+                "case {case}"
+            );
+            assert_eq!(Grant::default().meet(&a).action_kinds, a.action_kinds);
+        }
+        for kind in ActionKindName::ALL {
+            assert_eq!(
+                seen[&kind].len(),
+                4,
+                "{kind:?}: both, only the first, only the second and neither must each occur: {:?}",
+                seen[&kind]
+            );
+        }
+    }
+
+    #[test]
+    fn ut_94_the_meet_with_kinds_is_commutative_associative_and_idempotent() {
+        let mut rng = Rng(0x0040_0096);
+        for case in 0..CASES {
+            let (a, b, c) = (kinded(&mut rng), kinded(&mut rng), kinded(&mut rng));
+            assert_eq!(a.meet(&b), b.meet(&a), "commutative, case {case}");
+            assert_eq!(
+                a.meet(&b).meet(&c),
+                a.meet(&b.meet(&c)),
+                "associative, case {case}"
+            );
+            assert_eq!(a.meet(&a), a, "idempotent, case {case}");
+        }
+    }
+
+    #[test]
+    fn ut_94_grants_that_differ_only_in_kinds_narrow_the_generated_policies_alike() {
+        let mut rng = Rng(0x0040_0097);
+        let mut differed = 0;
+        for case in 0..CASES {
+            let policy = policy(&mut rng);
+            let first = kinded(&mut rng);
+            let second = Grant {
+                action_kinds: kinds(&mut rng),
+                ..first.clone()
+            };
+            differed += usize::from(first != second);
+            assert_eq!(first.narrow(&policy), second.narrow(&policy), "case {case}");
+        }
+        assert!(differed > CASES / 2, "{differed} pairs differed");
+    }
+
+    // ---- UT-95: the kinds ceiling in one client's ledger ----
+
+    fn only(kinds: &[ActionKindName]) -> Grant {
+        Grant {
+            action_kinds: Some(kinds.iter().copied().collect()),
+            ..limits(None, None)
+        }
+    }
+
+    fn allowed(ledger: &GrantLedger) -> Vec<ActionKindName> {
+        ActionKindName::ALL
+            .into_iter()
+            .filter(|kind| ledger.allows_kind(*kind))
+            .collect()
+    }
+
+    #[test]
+    fn ut_95_without_a_read_set_every_kind_is_allowed() {
+        use ActionKindName::{Click, Scroll, Type};
+        let mut ledger = GrantLedger::new(Duration::ZERO);
+        assert_eq!(allowed(&ledger), [Click, Type, Scroll]);
+        // A grant without a kinds limit sets no ceiling.
+        ledger.read(&limits(Some(3), Some(1_000)));
+        assert_eq!(allowed(&ledger), [Click, Type, Scroll]);
+    }
+
+    #[test]
+    fn ut_95_the_kinds_ceiling_is_the_intersection_of_every_set_read_and_never_widens() {
+        use ActionKindName::{Click, Scroll, Type};
+        let mut ledger = GrantLedger::new(Duration::ZERO);
+        ledger.read(&only(&[Click, Type, Scroll]));
+        assert_eq!(allowed(&ledger), [Click, Type, Scroll]);
+        ledger.read(&only(&[Click]));
+        assert_eq!(allowed(&ledger), [Click]);
+        ledger.read(&only(&[Click, Type, Scroll]));
+        assert_eq!(allowed(&ledger), [Click], "a widening is ignored");
+        ledger.read(&limits(None, None));
+        assert_eq!(allowed(&ledger), [Click], "a read without a limit keeps it");
+        // {click, type} → {click} → all three keeps {click}.
+        let mut stepwise = GrantLedger::new(Duration::ZERO);
+        stepwise.read(&only(&[Click, Type]));
+        assert_eq!(allowed(&stepwise), [Click, Type]);
+        stepwise.read(&only(&[Click]));
+        stepwise.read(&only(&[Click, Type, Scroll]));
+        assert_eq!(allowed(&stepwise), [Click]);
+        // The empty set allows no kind, and nothing read afterwards adds one.
+        let mut none = GrantLedger::new(Duration::ZERO);
+        none.read(&only(&[]));
+        assert_eq!(allowed(&none), Vec::<ActionKindName>::new());
+        none.read(&only(&[Click, Type, Scroll]));
+        none.read(&limits(None, None));
+        assert_eq!(allowed(&none), Vec::<ActionKindName>::new());
+        // Two sets with nothing in common reach the empty set by intersection.
+        let mut disjoint = GrantLedger::new(Duration::ZERO);
+        disjoint.read(&only(&[Click]));
+        disjoint.read(&only(&[Type, Scroll]));
+        assert_eq!(allowed(&disjoint), Vec::<ActionKindName>::new());
+    }
+
+    #[test]
+    fn ut_95_the_kinds_ceiling_leaves_the_budget_the_term_and_the_effective_grant_as_before() {
+        use ActionKindName::Click;
+        let grant = Grant {
+            action_kinds: Some(BTreeSet::from([Click])),
+            ..limits(Some(1), Some(1_000))
+        };
+        let mut ledger = GrantLedger::new(Duration::ZERO);
+        ledger.read(&grant);
+        assert!(!ledger.budget_spent());
+        assert!(!ledger.term_ended(Duration::from_millis(999)));
+        assert!(ledger.term_ended(Duration::from_millis(1_000)));
+        assert_eq!(
+            ledger.effective(Some(grant.clone()), Duration::from_millis(500)),
+            Some(grant.clone()),
+            "the effective grant is the grant, its kinds included"
+        );
+        ledger.record(&result(ActionStatus::InputDelivered, true));
+        assert!(ledger.budget_spent());
+        assert_eq!(ledger.spent(), 1);
+        // An ended term serves the default grant and leaves the kinds ceiling as it was.
+        assert_eq!(
+            ledger.effective(Some(grant), Duration::from_millis(1_000)),
+            None
+        );
+        assert_eq!(allowed(&ledger), [Click]);
     }
 
     /// The operator's store as the wrapper sees it: a policy the operator may change between

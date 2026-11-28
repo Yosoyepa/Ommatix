@@ -10,7 +10,8 @@ Característica: Varios agentes sobre un motor con un arrendamiento de entrada
   conectan con el saludo de un tique (ADR-0043, propuesta) por flujos en memoria y sus
   concesiones salen del archivo de concesiones del operador, leído en cada llamada de herramienta del
   cliente con tique. En BDD-72, BDD-74 y BDD-77 la concesión tiene un presupuesto de entregas o
-  un plazo. BDD-74 adelanta el reloj manual del mundo. El ejecutable
+  un plazo. BDD-74 adelanta el reloj manual del mundo. En BDD-78 a BDD-80 la concesión del archivo
+  lista los tipos de acción que permite. El ejecutable
   sirve el intermediario por un tubo con nombre sólo en Windows, compilado con `broker-pipe` y con
   el interruptor encendido; el tubo se prueba en el adaptador MCP y en el ejecutable, no aquí.
 
@@ -107,3 +108,27 @@ Característica: Varios agentes sobre un motor con un arrendamiento de entrada
     Y un agente conectado con ese tique que ha gastado su presupuesto con una acción real
     Cuando el operador sube el presupuesto del tique en el archivo a diez entregas
     Entonces una acción real nueva se rechaza con POLICY_DENIED nombrando el presupuesto sin ningún evento nuevo
+
+  @BDD-78 @RF-19 @IT-40
+  Escenario: BDD-78 Un agente al que sólo se le concede hacer clic
+    Dado un motor con el intermediario y un archivo de concesiones que da a un tique permiso para entregar y leer valores sólo con clics
+    Y un agente conectado con ese tique
+    Cuando intenta escribir en el campo una vez en vivo y otra en simulación
+    Entonces sus dos escrituras se rechazan con POLICY_DENIED nombrando los tipos de acción de la concesión sin entregar ningún evento
+    Y su acción real se entrega
+
+  @BDD-79 @RF-19 @IT-41
+  Escenario: BDD-79 Ampliar los tipos en el archivo no los amplía para un agente conectado
+    Dado un motor con el intermediario y un archivo de concesiones que da a un tique permiso para entregar y leer valores sólo con clics
+    Y un agente conectado con ese tique
+    Cuando el operador amplía en el archivo los tipos de acción del tique a los tres
+    Entonces su escritura simulada se rechaza con POLICY_DENIED nombrando los tipos de acción de la concesión sin entregar ningún evento
+
+  @BDD-80 @RF-19 @IT-41
+  Escenario: BDD-80 Un reintento de una acción cuyo tipo dejó de concederse se responde desde el diario
+    Dado un motor con el intermediario y un archivo de concesiones que da a un tique permiso para entregar y leer valores con clics y desplazamientos
+    Y un agente conectado con ese tique que ha entregado un clic real
+    Cuando el operador deja en el archivo sólo los desplazamientos para el tique
+    Y repite la misma petición
+    Entonces recibe el mismo resultado estructurado sin ningún evento nuevo
+    Y un clic real nuevo se rechaza con POLICY_DENIED nombrando los tipos de acción de la concesión sin ningún evento nuevo

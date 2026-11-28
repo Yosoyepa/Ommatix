@@ -31,30 +31,42 @@
 //!    store that cannot answer) is served under [`Grant::default`], which permits no live input
 //!    and no values (ADR-0040, decision 7).
 //!
-//!    A grant may also carry a delivery budget and a term (ADR-0040, proposed). Each client has a
-//!    [`GrantLedger`] from its admission, the term's start: every grant read at a call lowers
-//!    its ceilings to the meet of what was read so far, never raises them, and it counts the
-//!    client's results that reported input. At this step, with the call's one instant, a client
-//!    whose term has ended is served under [`Grant::default`], and one whose budget is spent
-//!    under its grant without live input.
+//!    A grant may also carry a delivery budget, a term and the action kinds it allows (ADR-0040,
+//!    proposed). Each client has a [`GrantLedger`] from its admission, the term's start: every
+//!    grant read at a call lowers its ceilings to the meet of what was read so far, never raises
+//!    them, and it counts the client's results that reported input. At this step, with the
+//!    call's one instant, a client whose term has ended is served under [`Grant::default`], and
+//!    one whose budget is spent under its grant without live input. A grant read with no kinds
+//!    limit, or no grant read, leaves the kinds ceiling as it was; before any set was read there
+//!    is none.
 //! 5. `observe_screen` publishes a new snapshot only for the holder, or for any client while
 //!    nobody holds the lease; any other client gets the published page served again for it,
-//!    or `STALE_SNAPSHOT` when nothing is published. `execute_action`, in this order: a dry run
-//!    goes to the engine for any client (decision 4); a client's own retry, a request
-//!    identifier its journal holds, goes to the engine whatever the term, the budget or the
-//!    lease: the engine answers it from the journal (a replay, or `REQUEST_CONFLICT` for other
-//!    arguments) and never delivers it again, so a client whose input was delivered learns so
-//!    even after it lost the lease. Any other live input is refused before the gate with
-//!    `POLICY_DENIED`, delivering and recording nothing, when the client's term has ended,
-//!    then when its budget is spent, then when it does not hold the lease; each refusal's
-//!    message names its cause. Only then does it reach the gate, and the result is counted in
-//!    the client's ledger when it reported input. Neither a dry run, a retry nor a refusal
-//!    spends anything. `get_engine_metrics` is answered as by the stdio server.
+//!    or `STALE_SNAPSHOT` when nothing is published. `execute_action`, in this order:
+//!    1. a client's own retry, a request identifier its journal holds, goes to the engine
+//!       without a kind, term, budget or lease refusal from this dispatch: the engine answers it
+//!       from the journal (a replay, or `REQUEST_CONFLICT` for other arguments) and never
+//!       delivers it again, so a client whose input was delivered learns so even after it lost
+//!       the lease or its kind was narrowed;
+//!    2. an action whose kind the client's kinds ceiling does not allow, a dry run or a live
+//!       action, is refused before the gate with `POLICY_DENIED`, simulating and delivering
+//!       nothing; a caller whose entry the broker no longer holds is refused here for every kind;
+//!    3. a dry run of an allowed kind goes to the engine for any client (decision 4);
+//!    4. any other live input is refused before the gate with `POLICY_DENIED`, delivering and
+//!       recording nothing, when the client's term has ended, then when its budget is spent,
+//!       then when it does not hold the lease;
+//!    5. only then does it reach the gate, and the result is counted in the client's ledger
+//!       when it reported input.
+//!
+//!    Each refusal of this dispatch names its limit and is not journaled. Neither a dry run, a
+//!    retry nor a refusal spends anything. `get_engine_metrics` is answered as by the stdio
+//!    server.
 //!
 //! The broker uses the call's entry instant for both limits. Its one lock covers the grant read,
 //! the checks, the engine call and the debit, so two new actions cannot both spend a budget of one.
 //! An action admitted before the term ends runs without a term recheck, including between the two
-//! phases of a type. Responses carry no numeric budget or term. A refusal names the limit.
+//! phases of a type. Responses carry no numeric budget or term. A refusal names the limit. The
+//! kinds check is made once, at the entry of the tool call, for the action's one kind: a `type`
+//! in two phases is refused before its focusing click or not at all.
 //!
 //! Responses have the stdio server's shape, with one addition in `_meta`: on `observe_screen`
 //! and `execute_action`, when the request carried `lease` or more than one client is connected,
@@ -169,6 +181,12 @@ const TERM_ENDED: &str = "live input is refused: this client's grant has reached
 /// spent (ADR-0040, proposed). It names the limit and quotes nothing.
 const BUDGET_SPENT: &str = "live input is refused: this client's grant has no delivery left in \
                             its budget; nothing was delivered";
+
+/// The refusal of an action, live or a dry run, new to the client's journal whose kind is not in
+/// the client's kinds ceiling (ADR-0040, proposed). It names the limit, not the kind, and quotes
+/// nothing (ADR-0021, ADR-0040 decision 9).
+const KIND_NOT_GRANTED: &str = "the action is refused: its kind is not one this client's grant \
+                                allows; nothing was simulated or delivered";
 
 /// The answer to an observation by a client that may not publish when nothing is published.
 const NOTHING_PUBLISHED: &str = "no snapshot is published and another client holds the input \
@@ -935,7 +953,13 @@ impl Backend for Member {
         // installed is the one the client may still use.
         let entry = state.clients.get_mut(&self.client);
         let read = self.shared.grant_of(entry.as_ref().map(|e| &e.authority));
-        let (grant, term_ended, budget_spent) = match entry {
+        // The action's kind against the kinds ceiling, after this call's read; a caller whose
+        // entry is gone is allowed no kind (fail closed).
+        let kind = match &call {
+            ToolCall::Act(request) => Some(request.action.name()),
+            ToolCall::Observe(..) | ToolCall::Metrics => None,
+        };
+        let (grant, term_ended, budget_spent, kind_allowed) = match entry {
             Some(entry) => {
                 if let Some(read) = &read {
                     entry.ledger.read(read);
@@ -944,9 +968,10 @@ impl Backend for Member {
                     entry.ledger.effective(read, now),
                     entry.ledger.term_ended(now),
                     entry.ledger.budget_spent(),
+                    kind.is_some_and(|kind| entry.ledger.allows_kind(kind)),
                 )
             }
-            None => (None, false, false),
+            None => (None, false, false, false),
         };
         let granted = Arc::clone(&state.granted);
         let _installed = granted.install(grant);
@@ -967,13 +992,22 @@ impl Backend for Member {
                 }
                 tools::observation(engine, result)
             }
-            // A dry run or a request already in this client's journal goes to the engine
-            // without a term, budget or lease refusal from this dispatch. A dry run spends
-            // nothing. The engine replays a known request or reports REQUEST_CONFLICT without
-            // delivering again (ADR-0039, decision 11; D24).
-            ToolCall::Act(request)
-                if request.dry_run || engine.knows_request(self.client, &request.request_id) =>
-            {
+            // A request already in this client's journal goes to the engine without a kind,
+            // term, budget or lease refusal from this dispatch. The engine replays it or reports
+            // REQUEST_CONFLICT without delivering again (ADR-0039, decision 11; D24).
+            ToolCall::Act(request) if engine.knows_request(self.client, &request.request_id) => {
+                let result = engine.execute_action_for(self.client, &request);
+                tools::action(&result, engine.last_action_timings())
+            }
+            // A request new to the journal whose kind the kinds ceiling does not allow, a dry run
+            // or a live action: refused before the gate, simulating, delivering and recording
+            // nothing (ADR-0040, proposed).
+            ToolCall::Act(request) if !kind_allowed => {
+                tools::action(&refused_before_the_gate(&request, KIND_NOT_GRANTED), None)
+            }
+            // A dry run of an allowed kind goes to the engine without a term, budget or lease
+            // refusal from this dispatch, and spends nothing.
+            ToolCall::Act(request) if request.dry_run => {
                 let result = engine.execute_action_for(self.client, &request);
                 tools::action(&result, engine.last_action_timings())
             }
@@ -1012,8 +1046,8 @@ fn nothing_published() -> ToolError {
     ToolError::new(ErrorCode::StaleSnapshot, NOTHING_PUBLISHED)
 }
 
-/// The broker's refusal of a live action before the gate (the term, the budget or the lease),
-/// shaped as the gate's own refusals: the request's identifiers, `rejected` with
+/// The broker's refusal of an action before the gate (the kind, the term, the budget or the
+/// lease), shaped as the gate's own refusals: the request's identifiers, `rejected` with
 /// `POLICY_DENIED` and `message`, nothing delivered. It is not journaled.
 fn refused_before_the_gate(request: &ActionRequest, message: &'static str) -> ActionResult {
     ActionResult {
@@ -1148,5 +1182,87 @@ impl BrokerConnection {
 impl Drop for BrokerConnection {
     fn drop(&mut self) {
         self.leave();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use ommatix_adapter_sim::{FixtureDesktop, FixtureScene};
+    use ommatix_application::{LocalPolicy, ManualClock, NoAccessibility};
+    use serde_json::json;
+
+    use super::*;
+
+    /// The operator of this unit test: the default policy.
+    struct Operator;
+
+    impl PolicyStore for Operator {
+        fn current(&self) -> LocalPolicy {
+            LocalPolicy::default()
+        }
+    }
+
+    /// IT-40, the arm of K4: a member whose client entry the broker no longer holds (as between
+    /// a leave and that member's last call) is refused every kind before the engine, a dry run
+    /// included. The public API reaches no such call, so the test removes the entry itself.
+    #[test]
+    fn it_40_a_member_whose_client_entry_is_gone_is_refused_every_kind_dry_runs_included() {
+        let clock = Arc::new(ManualClock::new());
+        let desktop = FixtureDesktop::new(FixtureScene::new(64, 64), clock.clone());
+        let ports = Ports {
+            capturer: Box::new(desktop.capturer()),
+            detector: Box::new(desktop.detector()),
+            recognizer: Box::new(desktop.recognizer()),
+            accessibility: Box::new(NoAccessibility),
+            actuator: Box::new(desktop.actuator()),
+            policy: Arc::new(Operator),
+            clock,
+        };
+        let broker = Broker::new(
+            EngineConfig::new("kinds-unit"),
+            ports,
+            McpConfig::default(),
+            Duration::from_secs(2),
+            2,
+        )
+        .expect("a valid broker");
+        let connection = broker.connect(None).expect("a client");
+        let member = connection.member.clone();
+        broker
+            .shared
+            .lock()
+            .expect("the lock")
+            .clients
+            .remove(&member.client);
+        for (action, extra) in [
+            ("click", json!({})),
+            ("type", json!({ "text": "x" })),
+            ("scroll", json!({ "direction": "down", "steps": 1 })),
+        ] {
+            for dry_run in [true, false] {
+                let mut arguments = json!({
+                    "request_id": format!("{action}-{dry_run}"), "session_id": "kinds-unit",
+                    "snapshot_id": "s1", "geometry_epoch": 1, "target_id": "e1",
+                    "expected_revision": 1, "action": action, "dry_run": dry_run
+                });
+                for (key, value) in extra.as_object().expect("an object") {
+                    arguments[key] = value.clone();
+                }
+                let output = member
+                    .call_tool("execute_action", &arguments)
+                    .unwrap_or_else(|_| panic!("{action} is answered"));
+                assert_eq!(
+                    output.structured["error"]["message"], KIND_NOT_GRANTED,
+                    "{action}, dry_run {dry_run}: {}",
+                    output.structured
+                );
+                assert_eq!(output.structured["status"], "rejected");
+            }
+        }
+        assert_eq!(
+            desktop.handed_actions().len(),
+            0,
+            "nothing reached the desktop"
+        );
     }
 }

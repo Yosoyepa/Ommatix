@@ -25,6 +25,7 @@
 //! in-memory streams, with their grants read from the product's grants file
 //! ([`GrantsFile`]) in a temporary directory, at each tool call for the ticket. BDD-72, BDD-74
 //! and BDD-77 give that file's grant a budget or term. BDD-74 advances the world's manual clock.
+//! BDD-78 to BDD-80 give that file's grant an `action_kinds` list and edit it in the file.
 //! The executable serves the broker only on a Windows build with `broker-pipe` and the switch on.
 //! The pipe is tested in the MCP adapter and the app.
 
@@ -82,7 +83,7 @@ const IMPLEMENTED: &[&str] = &[
     "BDD-46", "BDD-47", "BDD-48", "BDD-49", "BDD-50", "BDD-51", "BDD-52", "BDD-53", "BDD-54",
     "BDD-55", "BDD-56", "BDD-57", "BDD-58", "BDD-59", "BDD-60", "BDD-61", "BDD-62", "BDD-63",
     "BDD-64", "BDD-65", "BDD-66", "BDD-67", "BDD-68", "BDD-69", "BDD-70", "BDD-71", "BDD-72",
-    "BDD-74", "BDD-77",
+    "BDD-74", "BDD-77", "BDD-78", "BDD-79", "BDD-80",
 ];
 
 #[derive(Debug, Default, World)]
@@ -3477,6 +3478,8 @@ struct Cohort {
     grants: Option<GrantsDir>,
     /// The clock the engine and the broker read, when the scenario moves it (BDD-74).
     clock: Option<Arc<ManualClock>>,
+    /// The results of the `type` attempts a scenario sent, in order (BDD-78).
+    typed: Vec<Value>,
 }
 
 impl std::fmt::Debug for Cohort {
@@ -3518,6 +3521,7 @@ impl Cohort {
             observations: None,
             grants: None,
             clock: None,
+            typed: Vec::new(),
         }
     }
 
@@ -4258,4 +4262,141 @@ fn the_operator_raises_the_budget(e: &mut Engine) {
     e.cohort()
         .grants()
         .grant_the_ticket_with("delivery_budget = 10\n");
+}
+
+// ---- BDD-78, BDD-79, BDD-80: the action kinds a grant allows (ADR-0040, proposed) ----
+
+/// The broker's refusal of an action whose kind the grant does not allow (copied from the broker,
+/// so that a change of the text fails here).
+const KIND_NOT_GRANTED: &str = "the action is refused: its kind is not one this client's grant \
+                                allows; nothing was simulated or delivered";
+
+impl Cohort {
+    /// A `type` into the input of `page`.
+    fn type_into(page: &Value, request_id: &str, live: bool) -> Value {
+        let input = page["elements"]
+            .as_array()
+            .expect("a page")
+            .iter()
+            .find(|e| e["role"] == "input")
+            .expect("an input");
+        let mut arguments = Self::click(page, request_id, live);
+        arguments["target_id"] = input["target_id"].clone();
+        arguments["expected_revision"] = input["revision"].clone();
+        arguments["action"] = json!("type");
+        arguments["text"] = json!("hola");
+        arguments
+    }
+}
+
+/// Check the rejection code and status, the delivery flag, and the broker's kinds text.
+fn assert_refused_by_kind(result: &Value) {
+    assert_eq!(result["error"]["code"], "POLICY_DENIED", "{result}");
+    assert_eq!(result["status"], "rejected", "{result}");
+    assert_eq!(result["input_delivered"], false, "{result}");
+    assert_eq!(result["error"]["message"], KIND_NOT_GRANTED, "{result}");
+}
+
+#[given(
+    "un motor con el intermediario y un archivo de concesiones que da a un tique permiso para entregar y leer valores sólo con clics"
+)]
+fn an_engine_with_a_grant_of_clicks_only(e: &mut Engine) {
+    e.cohort = Some(Cohort::with_grants_file_with(
+        "action_kinds = [\"click\"]
+",
+    ));
+}
+
+#[given(
+    "un motor con el intermediario y un archivo de concesiones que da a un tique permiso para entregar y leer valores con clics y desplazamientos"
+)]
+fn an_engine_with_a_grant_of_clicks_and_scrolls(e: &mut Engine) {
+    e.cohort = Some(Cohort::with_grants_file_with(
+        "action_kinds = [\"click\", \"scroll\"]
+",
+    ));
+}
+
+/// Agent 0 sends a `type` on its last page; the broker refuses it by kind and the desktop gets
+/// no event.
+fn its_type_is_refused_by_kind(cohort: &mut Cohort, request_id: &str, live: bool) {
+    let before = cohort.events();
+    let page = cohort.page(0);
+    let result = cohort.act(0, &Cohort::type_into(&page, request_id, live));
+    assert_refused_by_kind(&result);
+    assert_eq!(cohort.events(), before, "the desktop gets no event");
+}
+
+#[when("intenta escribir en el campo una vez en vivo y otra en simulación")]
+fn it_tries_to_type_live_and_simulated(e: &mut Engine) {
+    let cohort = e.cohort();
+    let page = cohort.page(0);
+    for (request_id, live) in [("kinds-live-type", true), ("kinds-dry-type", false)] {
+        let result = cohort.act(0, &Cohort::type_into(&page, request_id, live));
+        cohort.typed.push(result);
+    }
+}
+
+#[then(
+    "sus dos escrituras se rechazan con POLICY_DENIED nombrando los tipos de acción de la concesión sin entregar ningún evento"
+)]
+fn both_types_are_refused_by_kind(e: &mut Engine) {
+    let cohort = e.cohort();
+    assert_eq!(
+        cohort.typed.len(),
+        2,
+        "a live and a simulated type were sent"
+    );
+    for result in &cohort.typed {
+        assert_refused_by_kind(result);
+    }
+    assert_eq!(cohort.events(), 0, "the desktop gets no event");
+}
+
+#[then(
+    "su escritura simulada se rechaza con POLICY_DENIED nombrando los tipos de acción de la concesión sin entregar ningún evento"
+)]
+fn its_simulated_type_is_refused_by_kind(e: &mut Engine) {
+    its_type_is_refused_by_kind(e.cohort(), "kinds-dry-type", false);
+}
+
+#[when("el operador amplía en el archivo los tipos de acción del tique a los tres")]
+fn the_operator_widens_the_kinds(e: &mut Engine) {
+    e.cohort().grants().grant_the_ticket_with(
+        "action_kinds = [\"click\", \"type\", \"scroll\"]
+",
+    );
+}
+
+#[given("un agente conectado con ese tique que ha entregado un clic real")]
+fn an_agent_with_the_ticket_that_delivered_a_click(e: &mut Engine) {
+    let cohort = e.cohort();
+    cohort.admit(SCENARIO_TICKET).expect("the ticket admits it");
+    cohort.observe(0, &json!({}));
+    let page = cohort.page(0);
+    let first = Cohort::click(&page, "kinds-first", true);
+    let result = cohort.act(0, &first);
+    assert_eq!(result["status"], "input_delivered", "{result}");
+    assert_eq!(cohort.events(), 1);
+    cohort.recorded = Some((first, result));
+}
+
+#[when("el operador deja en el archivo sólo los desplazamientos para el tique")]
+fn the_operator_leaves_only_scrolls(e: &mut Engine) {
+    e.cohort().grants().grant_the_ticket_with(
+        "action_kinds = [\"scroll\"]
+",
+    );
+}
+
+#[then(
+    "un clic real nuevo se rechaza con POLICY_DENIED nombrando los tipos de acción de la concesión sin ningún evento nuevo"
+)]
+fn a_new_live_click_is_refused_by_kind(e: &mut Engine) {
+    let cohort = e.cohort();
+    cohort.observe(0, &json!({}));
+    let page = cohort.page(0);
+    let result = cohort.act(0, &Cohort::click(&page, "kinds-new", true));
+    assert_refused_by_kind(&result);
+    assert_eq!(cohort.events(), 1, "nothing after the kinds were narrowed");
 }

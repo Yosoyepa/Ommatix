@@ -23,7 +23,7 @@ use ommatix_adapter_mcp::{
 };
 use ommatix_adapter_sim::fixture::{FixtureActuator, FixtureCapturer};
 use ommatix_adapter_sim::{FixtureDesktop, FixtureScene, confirmed};
-use ommatix_application::contract::ValidatedAction;
+use ommatix_application::contract::{ActionKindName, ValidatedAction};
 use ommatix_application::lease::{
     Acquired, ClientId, LeaseChange, LeaseRefusal, Released, Standing,
 };
@@ -4079,6 +4079,9 @@ const TERM_ENDED: &str = "live input is refused: this client's grant has reached
 /// The broker's refusal once a grant's delivery budget is spent.
 const BUDGET_SPENT: &str = "live input is refused: this client's grant has no delivery left in \
                             its budget; nothing was delivered";
+/// The broker's refusal of an action whose kind the client's kinds ceiling does not allow.
+const KIND_NOT_GRANTED: &str = "the action is refused: its kind is not one this client's grant \
+                                allows; nothing was simulated or delivered";
 
 /// A refusal before the gate with `POLICY_DENIED`, nothing delivered, and exactly `message`.
 fn refused_for(structured: &Value, message: &str) -> bool {
@@ -4088,11 +4091,12 @@ fn refused_for(structured: &Value, message: &str) -> bool {
         && structured["error"]["message"] == message
 }
 
-/// A refusal by any of the broker's three limits before the gate.
+/// A refusal by any of the broker's four limits before the gate.
 fn refused_by_the_broker(structured: &Value) -> bool {
     refused_without_lease(structured)
         || refused_for(structured, TERM_ENDED)
         || refused_for(structured, BUDGET_SPENT)
+        || refused_for(structured, KIND_NOT_GRANTED)
 }
 
 /// Everything the operator's policy allows, with a budget and a term in milliseconds.
@@ -4752,6 +4756,69 @@ enum LimitSeen {
     Other,
 }
 
+/// The one footer of a generated run (IT-39, IT-42). The run calls [`Footer::check`] once for
+/// every numbered step, the early paths (an admission, an action with no page) included, and
+/// asserts at the end that `checked` equals its number of steps.
+#[derive(Default)]
+struct Footer {
+    /// The steps checked so far.
+    checked: usize,
+    /// The desktop's handed actions already examined.
+    handed: usize,
+}
+
+impl Footer {
+    /// Compares the broker with the model after step `step`: the connected clients and the keys
+    /// of `spent` are the clients of `counts`, each count is the modeled one, the effective
+    /// policy equals the operator's between calls, the desktop's handoffs equal `reported`, the
+    /// modeled total of new results that reported input, and every action handed to the desktop
+    /// during this step has a kind `allowed` admits.
+    fn check(
+        &mut self,
+        step: usize,
+        world: &World,
+        broker: &Broker,
+        counts: &[(ClientId, u64)],
+        reported: usize,
+        allowed: &dyn Fn(ActionKindName) -> bool,
+    ) {
+        self.checked += 1;
+        let retained = broker.retained().unwrap();
+        let mut connected = BTreeSet::new();
+        for (client, spent) in counts {
+            connected.insert(*client);
+            assert_eq!(
+                retained.spent.get(client),
+                Some(spent),
+                "step {step}: the count of {client:?}"
+            );
+        }
+        assert_eq!(retained.clients, connected, "step {step}");
+        assert_eq!(
+            retained.spent.keys().copied().collect::<BTreeSet<_>>(),
+            connected
+        );
+        assert!(
+            !retained.grant_installed,
+            "step {step}: the effective policy differs from the operator's between calls"
+        );
+        assert_eq!(
+            world.events(),
+            reported,
+            "step {step}: desktop handoffs differ from the modeled total"
+        );
+        let handed = world.desktop.handed_actions();
+        for action in &handed[self.handed..] {
+            let kind = action.kind().name();
+            assert!(
+                allowed(kind),
+                "step {step}: a {kind:?} was handed to the desktop outside the acting client's kinds ceiling"
+            );
+        }
+        self.handed = handed.len();
+    }
+}
+
 fn random_limits(rng: &mut Rng) -> (Option<u32>, Option<u64>) {
     let budget = match rng.below(6) {
         0 | 1 => None,
@@ -4779,7 +4846,7 @@ fn it_39_generated_steps_match_the_ledger_and_new_input_respects_entry_limits() 
     let (mut issued, mut next_request) = (0_u64, 0_u64);
     let mut seen: BTreeMap<LimitSeen, usize> = BTreeMap::new();
     let mut reported = 0_usize;
-    let mut checked = 0_usize;
+    let mut footer = Footer::default();
 
     for step in 0..STEPS {
         let now = world.clock.now();
@@ -4966,34 +5033,17 @@ fn it_39_generated_steps_match_the_ledger_and_new_input_respects_entry_limits() 
             }
         }
         // After every step, compare connected clients, ledger counts and desktop handoffs with the model.
-        checked += 1;
-        let retained = broker.retained().unwrap();
-        let mut connected = BTreeSet::new();
-        for slot in slots.iter().flatten() {
-            let client = slot.conn.client();
-            connected.insert(client);
-            assert_eq!(
-                retained.spent.get(&client),
-                Some(&slot.account.spent),
-                "step {step}: the count of {client:?}"
-            );
-        }
-        assert_eq!(retained.clients, connected, "step {step}");
-        assert_eq!(
-            retained.spent.keys().copied().collect::<BTreeSet<_>>(),
-            connected
-        );
-        assert!(
-            !retained.grant_installed,
-            "step {step}: the effective policy differs from the operator's between calls"
-        );
-        assert_eq!(
-            world.events(),
-            reported,
-            "step {step}: desktop handoffs differ from the modeled total"
-        );
+        let counts: Vec<(ClientId, u64)> = slots
+            .iter()
+            .flatten()
+            .map(|slot| (slot.conn.client(), slot.account.spent))
+            .collect();
+        footer.check(step, &world, &broker, &counts, reported, &|_| true);
     }
-    assert_eq!(checked, STEPS, "the generated run did not check every step");
+    assert_eq!(
+        footer.checked, STEPS,
+        "the generated run did not check every step"
+    );
     for outcome in [
         LimitSeen::Delivered,
         LimitSeen::BudgetSpent,
@@ -5019,6 +5069,13 @@ fn it_39_generated_steps_match_the_ledger_and_new_input_respects_entry_limits() 
 /// is what this test drives.
 #[test]
 fn it_39_four_threads_with_a_budget_of_one_each_deliver_exactly_four_times() {
+    behind_the_watchdog(four_threads_with_a_budget_of_one_each);
+}
+
+/// Runs a threaded grant case (IT-39, IT-42) behind an outer wall-clock watchdog that can only
+/// fail the test: `case` builds, runs and drops its whole fixture on a worker the harness owns
+/// and never joins, and it is given the deadline its own loops check.
+fn behind_the_watchdog(case: fn(std::time::Instant)) {
     /// Wall-clock allowance for the whole case, including its cleanup.
     const DEADLINE: std::time::Duration = std::time::Duration::from_secs(120);
     // Use one wall-clock deadline for the whole case, including its worker joins and cleanup.
@@ -5028,7 +5085,7 @@ fn it_39_four_threads_with_a_budget_of_one_each_deliver_exactly_four_times() {
     let (done, outcome) = std::sync::mpsc::channel();
     let worker = std::thread::spawn(move || {
         let result = catch_unwind(AssertUnwindSafe(|| {
-            four_threads_with_a_budget_of_one_each(deadline);
+            case(deadline);
         }));
         let _ = done.send(result);
     });
@@ -5127,6 +5184,890 @@ fn four_threads_with_a_budget_of_one_each(deadline: std::time::Instant) {
         CLIENTS,
         "exactly four actions reached the desktop"
     );
+    for (conn, _) in results {
+        conn.close();
+    }
+}
+
+// ---- IT-40, IT-41, IT-42: the action kinds a grant allows (ADR-0040, proposed) ----
+
+fn kind_set(kinds: &[ActionKindName]) -> BTreeSet<ActionKindName> {
+    kinds.iter().copied().collect()
+}
+
+/// Everything the operator's policy allows, limited to `kinds`; `None` sets no kinds limit.
+fn allowing(kinds: Option<&[ActionKindName]>) -> Grant {
+    Grant {
+        action_kinds: kinds.map(kind_set),
+        ..full()
+    }
+}
+
+/// A scroll of one step down over the button of `page`.
+fn scroll_on(page: &Value, request_id: &str, live: bool) -> Value {
+    let mut arguments = click(page, request_id, live);
+    arguments["action"] = json!("scroll");
+    arguments["direction"] = json!("down");
+    arguments["steps"] = json!(1);
+    arguments
+}
+
+/// A request of `kind` on `page`: a click or a scroll on the button, a `type` into the input.
+fn of_kind(kind: ActionKindName, page: &Value, request_id: &str, live: bool) -> Value {
+    match kind {
+        ActionKindName::Click => click(page, request_id, live),
+        ActionKindName::Type => type_into(page, request_id, live),
+        ActionKindName::Scroll => scroll_on(page, request_id, live),
+    }
+}
+
+/// The broker's refusal by kind: `POLICY_DENIED` with the kinds text, `rejected`, nothing
+/// delivered.
+fn refused_by_kind(structured: &Value) -> bool {
+    refused_for(structured, KIND_NOT_GRANTED)
+}
+
+/// A result that reports input: delivered, or `indeterminate`.
+fn reports_input(structured: &Value) -> bool {
+    delivered(structured) || structured["status"] == "indeterminate"
+}
+
+/// The grant equal to the operator's policy of these tests, with `kinds`.
+fn equal_to_policy_with(kinds: Option<&[ActionKindName]>) -> Grant {
+    let policy = live_policy();
+    Grant {
+        applications: policy.allowed_applications.iter().cloned().collect(),
+        deliver_input: policy.actuation_enabled,
+        read_values: policy.include_values,
+        action_kinds: kinds.map(kind_set),
+        ..Grant::default()
+    }
+}
+
+#[test]
+fn it_40_a_grant_of_click_refuses_type_and_scroll_live_and_dry_before_the_engine_and_delivers_a_click()
+ {
+    // Two-phase typing with focus reported from the first read: a `type` that reached the engine
+    // would hand a focusing click to the desktop and read focus.
+    let world = World::phased(0);
+    let broker = world.broker(McpConfig::default(), 8);
+    let mut conn = broker
+        .connect(Some(allowing(Some(&[ActionKindName::Click]))))
+        .unwrap();
+    let page = observe(&mut conn);
+    let journaled = broker.retained().unwrap().engine["journal_entries"];
+    let polls = world.phases().polls.load(Ordering::SeqCst);
+    for arguments in [
+        type_into(&page, "k1", true),
+        type_into(&page, "k2", false),
+        scroll_on(&page, "k3", false),
+        scroll_on(&page, "k4", true),
+    ] {
+        let result = act(&mut conn, arguments.clone());
+        assert!(refused_by_kind(&result), "{arguments}: {result}");
+        assert_no_screen_text(&result);
+    }
+    assert_eq!(world.events(), 0, "no event, so no focusing click");
+    assert_eq!(
+        world.phases().polls.load(Ordering::SeqCst),
+        polls,
+        "no focus read"
+    );
+    assert_eq!(world.phases().keys.load(Ordering::SeqCst), 0, "no keys");
+    assert_eq!(
+        broker.retained().unwrap().engine["journal_entries"],
+        journaled,
+        "the refusals are not journaled"
+    );
+    assert_eq!(spent_by(&broker, &conn), Some(0));
+    // Not journaled: the same identifier is new again, and is refused again.
+    assert!(refused_by_kind(&act(
+        &mut conn,
+        type_into(&page, "k1", true)
+    )));
+    // The refusals did not spend the published snapshot: a live click on that page is delivered.
+    let clicked = act(&mut conn, click(&page, "k5", true));
+    assert!(delivered(&clicked), "{clicked}");
+    assert_eq!(world.events(), 1);
+    assert_eq!(spent_by(&broker, &conn), Some(1));
+}
+
+#[test]
+fn it_40_a_kind_refusal_carries_the_lease_report_of_a_refusal_for_want_of_the_lease() {
+    let rig = rig();
+    let mut holder = rig.connect(Some(full()));
+    let mut other = rig.connect(Some(allowing(Some(&[ActionKindName::Click]))));
+    holder.acquire().unwrap();
+    let page = observe(&mut holder);
+    let by_kind = act_result(&mut other, type_into(&page, "m1", true));
+    let by_lease = act_result(&mut other, click(&page, "m2", true));
+    assert!(refused_by_kind(&by_kind["structuredContent"]), "{by_kind}");
+    assert!(
+        refused_without_lease(&by_lease["structuredContent"]),
+        "{by_lease}"
+    );
+    let kind_meta = lease_of(&by_kind);
+    assert!(kind_meta.is_some(), "{by_kind}");
+    assert_eq!(kind_meta, lease_of(&by_lease));
+    assert_eq!(rig.world.events(), 0);
+}
+
+#[test]
+fn it_40_an_empty_kinds_list_refuses_a_dry_run_click_and_no_limit_or_the_three_kinds_simulate_each_kind()
+ {
+    let rig = rig();
+    let mut nothing = rig.connect(Some(allowing(Some(&[]))));
+    let page = observe(&mut nothing);
+    let dry = act(&mut nothing, click(&page, "e1", false));
+    assert!(refused_by_kind(&dry), "{dry}");
+    drop(nothing);
+    for kinds in [None, Some(&ActionKindName::ALL[..])] {
+        let mut conn = rig.connect(Some(allowing(kinds)));
+        let page = observe(&mut conn);
+        for kind in ActionKindName::ALL {
+            let id = format!("s-{}", kind.as_str());
+            let simulated = act(&mut conn, of_kind(kind, &page, &id, false));
+            assert_eq!(
+                simulated["status"], "simulated",
+                "{kinds:?} {kind:?}: {simulated}"
+            );
+        }
+        let live = act(&mut conn, click(&page, "live", true));
+        assert!(delivered(&live), "{kinds:?}: {live}");
+        drop(conn);
+    }
+    assert_eq!(rig.world.events(), 2);
+}
+
+#[test]
+fn it_40_the_schemas_action_names_are_the_kind_names_and_each_parses_to_its_kind() {
+    let schema: Value =
+        serde_json::from_str(ommatix_adapter_mcp::schemas::EXECUTE_ACTION_INPUT).unwrap();
+    let names: Vec<&str> = schema["properties"]["action"]["enum"]
+        .as_array()
+        .expect("the action enumeration")
+        .iter()
+        .map(|name| name.as_str().expect("a name"))
+        .collect();
+    assert_eq!(names, ActionKindName::ALL.map(ActionKindName::as_str));
+    for name in names {
+        let mut arguments = json!({
+            "request_id": "r", "session_id": SESSION, "snapshot_id": "s1",
+            "geometry_epoch": 1, "target_id": "e1", "expected_revision": 1, "action": name
+        });
+        match name {
+            "type" => arguments["text"] = json!("x"),
+            "scroll" => {
+                arguments["direction"] = json!("down");
+                arguments["steps"] = json!(1);
+            }
+            _ => {}
+        }
+        let request =
+            ommatix_adapter_mcp::dto::parse_action_args(&arguments).expect("valid arguments");
+        assert_eq!(request.action.name().as_str(), name);
+    }
+}
+
+/// Dry runs of the three kinds on one page, then a live click, a live `type` and a live scroll,
+/// each on a page observed for it, and the metrics.
+fn kinds_session(twin: &mut Twin) {
+    let page = twin.structured("observe_screen", json!({ "include_values": true }));
+    for kind in ActionKindName::ALL {
+        let id = format!("dry-{}", kind.as_str());
+        let dry = twin.structured("execute_action", of_kind(kind, &page, &id, false));
+        assert_eq!(dry["status"], "simulated", "{kind:?}: {dry}");
+    }
+    for kind in ActionKindName::ALL {
+        let page = twin.structured("observe_screen", json!({}));
+        let id = format!("live-{}", kind.as_str());
+        twin.structured("execute_action", of_kind(kind, &page, &id, true));
+    }
+    twin.structured("get_engine_metrics", json!({}));
+}
+
+#[test]
+fn it_19_a_sole_client_with_the_policys_grant_listing_the_three_kinds_gets_the_stdio_bytes_for_the_exercised_requests()
+ {
+    let all = Some(&ActionKindName::ALL[..]);
+    let mut twin = Twin::with_grant(McpConfig::default(), true, equal_to_policy_with(all));
+    twin.request("server/discover", json!({}));
+    scripted_session(&mut twin);
+    let before = twin.compared;
+    kinds_session(&mut twin);
+    assert_eq!(
+        twin.compared,
+        before + 11,
+        "every kinds request was compared"
+    );
+}
+
+#[test]
+fn it_19_a_sole_client_with_the_policys_grant_and_only_click_gets_the_stdio_bytes_until_its_first_type()
+ {
+    let only_click = Some(&[ActionKindName::Click][..]);
+    let mut twin = Twin::with_grant(McpConfig::default(), true, equal_to_policy_with(only_click));
+    twin.request("server/discover", json!({}));
+    twin.request("tools/list", json!({}));
+    let page = twin.structured("observe_screen", json!({ "include_values": true }));
+    assert_eq!(
+        twin.structured("execute_action", click(&page, "c0", false))["status"],
+        "simulated"
+    );
+    assert!(delivered(
+        &twin.structured("execute_action", click(&page, "c1", true))
+    ));
+    let page = twin.structured("observe_screen", json!({}));
+    assert_eq!(twin.compared, 6);
+    // A dry-run type: the stdio server simulates it and the broker refuses it by kind.
+    let message = json!({ "jsonrpc": "2.0", "id": 99, "method": "tools/call",
+        "params": { "_meta": modern_meta(), "name": "execute_action",
+                    "arguments": type_into(&page, "t0", false) } })
+    .to_string();
+    let stdio: Value =
+        serde_json::from_str(&twin.stdio.handle_message(message.as_bytes()).unwrap()).unwrap();
+    let broker: Value = serde_json::from_str(
+        &twin
+            .broker
+            .connection()
+            .handle_message(message.as_bytes())
+            .unwrap(),
+    )
+    .unwrap();
+    assert_eq!(stdio["result"]["structuredContent"]["status"], "simulated");
+    assert!(refused_by_kind(&broker["result"]["structuredContent"]));
+}
+
+/// A broker with an in-memory grant store over `world`, and one client admitted with ticket 1
+/// under `grant`.
+fn ticketed_on(world: World, grant: Grant) -> (World, Arc<Grants>, Broker, BrokerConnection) {
+    let grants = Arc::new(Grants::default());
+    let broker = world.ticket_broker(grants.clone(), 8);
+    grants.set(&ticket(1), Some(grant));
+    let conn = broker.admit(ticket(1).into_bytes()).unwrap();
+    (world, grants, broker, conn)
+}
+
+#[test]
+fn it_41_a_type_delivered_under_click_and_type_replays_after_the_store_narrows_to_click_and_a_new_type_is_refused()
+ {
+    use ActionKindName::{Click, Type};
+    let (world, grants, broker, mut conn) =
+        ticketed_on(World::phased(0), allowing(Some(&[Click, Type])));
+    let page = observe(&mut conn);
+    let typed_arguments = type_into(&page, "t1", true);
+    let typed = act(&mut conn, typed_arguments.clone());
+    assert!(delivered(&typed), "{typed}");
+    assert_eq!(world.phases().keys.load(Ordering::SeqCst), 1);
+    let events = world.events();
+    // The in-memory store narrows the grant to click.
+    grants.set(&ticket(1), Some(allowing(Some(&[Click]))));
+    assert_eq!(
+        act(&mut conn, typed_arguments),
+        typed,
+        "the retry replays the stored result"
+    );
+    // The same identifier with other arguments, of the kind no longer allowed: a conflict.
+    let conflict = act(&mut conn, type_into(&page, "t1", false));
+    assert_eq!(code(&conflict), Some("REQUEST_CONFLICT"), "{conflict}");
+    let page = observe(&mut conn);
+    let fresh = act(&mut conn, type_into(&page, "t2", true));
+    assert!(refused_by_kind(&fresh), "{fresh}");
+    assert_eq!(world.events(), events, "no new event");
+    assert_eq!(world.phases().keys.load(Ordering::SeqCst), 1, "no new keys");
+    assert_eq!(spent_by(&broker, &conn), Some(1));
+}
+
+#[test]
+fn it_41_a_raise_a_withdrawal_a_relisting_and_a_purge_keep_the_kinds_ceiling_and_a_new_ticket_has_none()
+ {
+    use ActionKindName::{Click, Type};
+    let all = Some(&ActionKindName::ALL[..]);
+    let (world, grants, broker, mut conn) =
+        ticketed_on(World::new(), allowing(Some(&[Click, Type])));
+    // Each tool call reads the store: {click, type}, then {click}.
+    metrics(&mut conn);
+    grants.set(&ticket(1), Some(allowing(Some(&[Click]))));
+    metrics(&mut conn);
+    grants.set(&ticket(1), Some(allowing(None)));
+    let page = observe(&mut conn);
+    let raised = act(&mut conn, type_into(&page, "w1", false));
+    assert!(refused_by_kind(&raised), "a raise to no limit: {raised}");
+    grants.set(&ticket(1), Some(allowing(all)));
+    let raised = act(&mut conn, type_into(&page, "w2", false));
+    assert!(
+        refused_by_kind(&raised),
+        "a raise to the three kinds: {raised}"
+    );
+    // Withdrawn: no grant is read, and the ceiling stays.
+    grants.set(&ticket(1), None);
+    let withdrawn = act(&mut conn, type_into(&page, "w3", false));
+    assert!(refused_by_kind(&withdrawn), "a withdrawal: {withdrawn}");
+    assert_eq!(
+        act(&mut conn, click(&page, "w4", false))["status"],
+        "simulated",
+        "an allowed kind still dry-runs"
+    );
+    grants.set(&ticket(1), Some(allowing(all)));
+    let relisted = act(&mut conn, type_into(&page, "w5", false));
+    assert!(refused_by_kind(&relisted), "a relisting: {relisted}");
+    world.operator.request_purge();
+    let page = observe(&mut conn);
+    assert!(!world.operator.purge_pending(), "the purge was honoured");
+    let purged = act(&mut conn, type_into(&page, "w6", false));
+    assert!(refused_by_kind(&purged), "a purge: {purged}");
+    // A new ticket is a new client, with no kinds ceiling.
+    grants.set(&ticket(2), Some(allowing(all)));
+    let mut second = broker.admit(ticket(2).into_bytes()).unwrap();
+    let page = observe(&mut second);
+    let dry = act(&mut second, type_into(&page, "w7", false));
+    assert_eq!(dry["status"], "simulated", "{dry}");
+    assert_eq!(world.events(), 0);
+}
+
+#[test]
+fn it_41_a_forbidden_kind_is_refused_by_kind_where_an_allowed_kind_gets_the_term_budget_or_lease_refusal()
+ {
+    let only_click = |budget: Option<u32>, term_ms: Option<u64>| Grant {
+        action_kinds: Some(kind_set(&[ActionKindName::Click])),
+        ..limited(budget, term_ms)
+    };
+    let rig = rig();
+    // An ended term.
+    let mut ended = rig.connect(Some(only_click(None, Some(1_000))));
+    let page = see(&mut ended);
+    rig.world.advance(ms(1_000));
+    assert!(refused_by_kind(&act(
+        &mut ended,
+        type_into(&page, "o1", true)
+    )));
+    assert!(refused_by_kind(&act(
+        &mut ended,
+        type_into(&page, "o2", false)
+    )));
+    assert!(refused_for(
+        &act(&mut ended, click(&page, "o3", true)),
+        TERM_ENDED
+    ));
+    drop(ended);
+    // A spent budget.
+    let mut spent = rig.connect(Some(only_click(Some(0), None)));
+    let page = observe(&mut spent);
+    assert!(refused_by_kind(&act(
+        &mut spent,
+        scroll_on(&page, "o4", true)
+    )));
+    assert!(refused_for(
+        &act(&mut spent, click(&page, "o5", true)),
+        BUDGET_SPENT
+    ));
+    drop(spent);
+    // Not the holder.
+    let mut holder = rig.connect(Some(full()));
+    let mut waiter = rig.connect(Some(only_click(None, None)));
+    holder.acquire().unwrap();
+    let page = observe(&mut holder);
+    assert!(refused_by_kind(&act(
+        &mut waiter,
+        type_into(&page, "o6", true)
+    )));
+    assert!(refused_without_lease(&act(
+        &mut waiter,
+        click(&page, "o7", true)
+    )));
+    assert_eq!(rig.world.events(), 0);
+}
+
+#[test]
+fn it_41_a_forbidden_kind_on_a_spent_snapshot_is_refused_by_kind_and_an_allowed_kind_is_stale() {
+    let rig = rig();
+    let mut conn = rig.connect(Some(allowing(Some(&[ActionKindName::Click]))));
+    let page = observe(&mut conn);
+    assert!(delivered(&act(&mut conn, click(&page, "p1", true))));
+    // The delivery spent the published snapshot.
+    let forbidden = act(&mut conn, type_into(&page, "p2", false));
+    assert!(refused_by_kind(&forbidden), "{forbidden}");
+    let allowed = act(&mut conn, click(&page, "p3", false));
+    assert_eq!(code(&allowed), Some("STALE_SNAPSHOT"), "{allowed}");
+    assert_eq!(rig.world.events(), 1);
+}
+
+#[test]
+fn it_41_a_handed_grant_is_limited_by_its_kinds_and_a_client_without_a_grant_simulates_each_kind() {
+    let rig = rig();
+    let mut handed = rig.connect(Some(allowing(Some(&[ActionKindName::Scroll]))));
+    let page = observe(&mut handed);
+    assert!(refused_by_kind(&act(
+        &mut handed,
+        click(&page, "h1", false)
+    )));
+    assert_eq!(
+        act(&mut handed, scroll_on(&page, "h2", false))["status"],
+        "simulated"
+    );
+    drop(handed);
+    let mut without = rig.connect(None);
+    let page = observe(&mut without);
+    for kind in ActionKindName::ALL {
+        let id = format!("n-{}", kind.as_str());
+        let dry = act(&mut without, of_kind(kind, &page, &id, false));
+        assert_eq!(dry["status"], "simulated", "{kind:?}: {dry}");
+    }
+    let live = act(&mut without, click(&page, "n-live", true));
+    assert_eq!(code(&live), Some("POLICY_DENIED"), "{live}");
+    assert!(
+        !refused_by_the_broker(&live),
+        "the gate refuses it, not the broker: {live}"
+    );
+    drop(without);
+    // An empty handshake reads no grant either.
+    let broker = rig.world.ticket_broker(Arc::new(Grants::default()), 8);
+    let mut empty = broker.admit(Vec::new()).unwrap();
+    let page = observe(&mut empty);
+    let dry = act(&mut empty, type_into(&page, "n-empty", false));
+    assert_eq!(dry["status"], "simulated", "{dry}");
+    assert_eq!(rig.world.events(), 0);
+}
+
+/// One client of the generated kinds run, and its limits as the test predicts them.
+struct Kinded {
+    conn: BrokerConnection,
+    account: Account,
+    /// The predicted kinds ceiling: `None` while no set has been read.
+    ceiling: Option<BTreeSet<ActionKindName>>,
+    /// The ticket it attached with, or the grant it was handed (`None` for no grant).
+    ticket: Option<String>,
+    handed: Option<Grant>,
+    page: Option<Value>,
+    /// The latest requests the engine answered for it, with their kind and result.
+    recent: Vec<(Value, Value, ActionKindName)>,
+}
+
+impl Kinded {
+    /// Reads `grant` as the broker does at a call's entry: the kinds ceiling becomes the
+    /// intersection, and the budget and term as in IT-39. Returns whether the budget or term
+    /// went down.
+    fn read(&mut self, grant: &Grant) -> bool {
+        self.ceiling = match (&self.ceiling, &grant.action_kinds) {
+            (Some(held), Some(read)) => Some(held.intersection(read).copied().collect()),
+            (Some(held), None) => Some(held.clone()),
+            (None, read) => read.clone(),
+        };
+        self.account.read(grant)
+    }
+
+    fn allows(&self, kind: ActionKindName) -> bool {
+        self.ceiling
+            .as_ref()
+            .is_none_or(|ceiling| ceiling.contains(&kind))
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum KindSeen {
+    Delivered,
+    LiveKindRefusal,
+    DryKindRefusal,
+    ReplayOfForbiddenKind,
+    IgnoredWidening,
+    ForbiddenKindWithEndedTerm,
+    DryRun,
+    Conflict,
+    Other,
+}
+
+/// No kinds limit, or one of the eight sets of kinds.
+fn random_kinds(rng: &mut Rng) -> Option<BTreeSet<ActionKindName>> {
+    let set = rng.below(9).checked_sub(1)?;
+    Some(
+        ActionKindName::ALL
+            .into_iter()
+            .enumerate()
+            .filter(|(bit, _)| set & (1 << bit) != 0)
+            .map(|(_, kind)| kind)
+            .collect(),
+    )
+}
+
+/// A grant with random limits: a budget, a term and a kinds set.
+fn random_grant(rng: &mut Rng) -> Grant {
+    let (budget, term_ms) = random_limits(rng);
+    Grant {
+        action_kinds: random_kinds(rng),
+        ..limited(budget, term_ms)
+    }
+}
+
+#[test]
+#[allow(clippy::too_many_lines)] // one generated run: each kind of step beside its prediction
+fn it_42_generated_steps_match_the_kinds_ceiling_and_no_forbidden_kind_is_simulated_or_handed() {
+    const STEPS: usize = 8_000;
+    const SLOTS: usize = 4;
+    let world = World::new();
+    let grants = Arc::new(Grants::default());
+    let broker = world.ticket_broker(grants.clone(), SLOTS);
+    let mut rng = Rng(0x0040_D142);
+    let mut slots: Vec<Option<Kinded>> = (0..SLOTS).map(|_| None).collect();
+    let (mut issued, mut next_request) = (0_u64, 0_u64);
+    let mut seen: BTreeMap<KindSeen, usize> = BTreeMap::new();
+    let mut reported = 0_usize;
+    let mut footer = Footer::default();
+
+    for step in 0..STEPS {
+        let now = world.clock.now();
+        let index = rng.below(SLOTS);
+        let dice = rng.below(100);
+        // The acting client's predicted ceiling at this step's call; `None` when nobody acts.
+        let mut acting: Option<Option<BTreeSet<ActionKindName>>> = None;
+        'step: {
+            let Some(slot) = slots[index].as_mut() else {
+                // Admit a client by ticket, or by hand with a grant or without one.
+                let grant = random_grant(&mut rng);
+                let (conn, ticket, handed) = match rng.below(10) {
+                    0..=4 => {
+                        issued += 1;
+                        let presented = ticket(issued);
+                        grants.set(&presented, Some(grant));
+                        let conn = broker.admit(presented.clone().into_bytes()).unwrap();
+                        (conn, Some(presented), None)
+                    }
+                    5..=8 => (
+                        broker.connect(Some(grant.clone())).unwrap(),
+                        None,
+                        Some(grant),
+                    ),
+                    _ => (broker.connect(None).unwrap(), None, None),
+                };
+                slots[index] = Some(Kinded {
+                    conn,
+                    account: Account::new(now),
+                    ceiling: None,
+                    ticket,
+                    handed,
+                    page: None,
+                    recent: Vec::new(),
+                });
+                break 'step;
+            };
+            // The grant this call will read: the store's, or the one handed in.
+            let reads = |slot: &Kinded| match &slot.ticket {
+                Some(presented) => grants.listed().get(&sha256(presented)).cloned(),
+                None => slot.handed.clone(),
+            };
+            match dice {
+                // Leave.
+                0..=3 => {
+                    let slot = slots[index].take().unwrap();
+                    slot.conn.close();
+                }
+                // Edit the in-memory grant store: list the grant again with random limits
+                // (which narrows, widens or keeps each one), or withdraw it.
+                4..=13 => {
+                    if let Some(presented) = &slot.ticket {
+                        let edit = if rng.chance(15) {
+                            None
+                        } else {
+                            Some(random_grant(&mut rng))
+                        };
+                        grants.set(presented, edit);
+                    }
+                }
+                // Time passes (less often than in IT-39, so that terms leave room for deliveries).
+                14..=17 => world.advance(ms(u64::try_from(100 + rng.below(1_400)).unwrap())),
+                // The lease, through the methods (no tool call: the store is not asked); asked for more often than in IT-39.
+                18..=33 => {
+                    if rng.chance(80) {
+                        let _ = slot.conn.acquire();
+                    } else {
+                        let _ = slot.conn.release();
+                    }
+                }
+                // The operator's purge, honoured at the next request: it forgets every journal.
+                34..=35 => {
+                    world.operator.request_purge();
+                    for slot in slots.iter_mut().flatten() {
+                        slot.recent.clear();
+                    }
+                }
+                // Observe, asking for the lease on the wire half of the time.
+                36..=55 => {
+                    if let Some(grant) = reads(slot) {
+                        slot.read(&grant);
+                    }
+                    let arguments = if rng.chance(50) {
+                        json!({ "lease": "acquire" })
+                    } else {
+                        json!({})
+                    };
+                    let page = observe_with(&mut slot.conn, arguments)["structuredContent"].clone();
+                    if page["elements"].is_array() {
+                        slot.page = Some(page);
+                    }
+                }
+                // Act: a new request of a random kind (live or dry), a retry or a conflict.
+                _ => {
+                    let retry = dice >= 90 && !slot.recent.is_empty();
+                    let conflict = !retry && dice >= 86 && !slot.recent.is_empty();
+                    let (arguments, kind, known) = if retry || conflict {
+                        let (arguments, result, kind) =
+                            slot.recent[rng.below(slot.recent.len())].clone();
+                        if conflict {
+                            let mut other = arguments.clone();
+                            other["dry_run"] = json!(arguments["dry_run"] != true);
+                            (other, kind, Some(result))
+                        } else {
+                            (arguments, kind, Some(result))
+                        }
+                    } else {
+                        let Some(page) = &slot.page else { break 'step };
+                        next_request += 1;
+                        let kind = ActionKindName::ALL[rng.below(3)];
+                        let live = rng.chance(70);
+                        let id = format!("g{next_request}");
+                        (of_kind(kind, page, &id, live), kind, None)
+                    };
+                    // The grant this call reads, as the broker reads it at the call's entry.
+                    let read = reads(slot);
+                    if let Some(grant) = &read {
+                        slot.read(grant);
+                    }
+                    acting = Some(slot.ceiling.clone());
+                    let allowed = slot.allows(kind);
+                    let live = arguments["dry_run"] == false;
+                    let response = act(&mut slot.conn, arguments.clone());
+                    assert_no_screen_text(&response);
+                    let outcome = match &known {
+                        Some(stored) if !conflict => {
+                            assert_eq!(&response, stored, "step {step}: a retry replays");
+                            if allowed {
+                                KindSeen::Other
+                            } else {
+                                KindSeen::ReplayOfForbiddenKind
+                            }
+                        }
+                        Some(_) => {
+                            assert_eq!(code(&response), Some("REQUEST_CONFLICT"), "step {step}");
+                            KindSeen::Conflict
+                        }
+                        None if !allowed => {
+                            assert!(
+                                refused_by_kind(&response),
+                                "step {step}: a new {kind:?} outside the ceiling: {response}"
+                            );
+                            let widened = read.as_ref().is_some_and(|grant| {
+                                grant
+                                    .action_kinds
+                                    .as_ref()
+                                    .is_none_or(|kinds| kinds.contains(&kind))
+                            });
+                            if widened {
+                                KindSeen::IgnoredWidening
+                            } else if live && slot.account.term_ended(now) {
+                                KindSeen::ForbiddenKindWithEndedTerm
+                            } else if live {
+                                KindSeen::LiveKindRefusal
+                            } else {
+                                KindSeen::DryKindRefusal
+                            }
+                        }
+                        None if !live => {
+                            assert!(!refused_by_the_broker(&response), "step {step}");
+                            KindSeen::DryRun
+                        }
+                        None if slot.account.term_ended(now) => {
+                            assert!(
+                                refused_for(&response, TERM_ENDED),
+                                "step {step}: {response}"
+                            );
+                            KindSeen::Other
+                        }
+                        None if slot.account.budget_spent() => {
+                            assert!(
+                                refused_for(&response, BUDGET_SPENT),
+                                "step {step}: {response}"
+                            );
+                            KindSeen::Other
+                        }
+                        None => {
+                            assert!(
+                                !refused_for(&response, TERM_ENDED)
+                                    && !refused_for(&response, BUDGET_SPENT)
+                                    && !refused_by_kind(&response),
+                                "step {step}: {response}"
+                            );
+                            if reports_input(&response) {
+                                // A new result that reports input must fit the budget in force at this call's entry.
+                                assert!(
+                                    slot.account
+                                        .budget
+                                        .is_none_or(|budget| slot.account.spent < u64::from(budget)),
+                                    "step {step}: new input exceeded the budget ceiling at entry"
+                                );
+                                assert!(
+                                    slot.account.end().is_none_or(|end| now < end),
+                                    "step {step}: new input was reported for a call at or after the term's end"
+                                );
+                                slot.account.spent += 1;
+                                reported += 1;
+                                KindSeen::Delivered
+                            } else {
+                                KindSeen::Other
+                            }
+                        }
+                    };
+                    // What the engine answered is in the client's journal; the broker's refusals
+                    // are not.
+                    if known.is_none() && !refused_by_the_broker(&response) {
+                        slot.recent.push((arguments, response, kind));
+                        if slot.recent.len() > 8 {
+                            slot.recent.remove(0);
+                        }
+                    }
+                    *seen.entry(outcome).or_default() += 1;
+                }
+            }
+        }
+        // After every step, compare connected clients, ledger counts, desktop handoffs and the
+        // kinds of the actions handed during the step with the model.
+        let counts: Vec<(ClientId, u64)> = slots
+            .iter()
+            .flatten()
+            .map(|slot| (slot.conn.client(), slot.account.spent))
+            .collect();
+        let allowed = |kind: ActionKindName| {
+            acting
+                .as_ref()
+                .is_some_and(|ceiling| ceiling.as_ref().is_none_or(|c| c.contains(&kind)))
+        };
+        footer.check(step, &world, &broker, &counts, reported, &allowed);
+    }
+    assert_eq!(
+        footer.checked, STEPS,
+        "the generated run did not check every step"
+    );
+    for outcome in [
+        KindSeen::Delivered,
+        KindSeen::LiveKindRefusal,
+        KindSeen::DryKindRefusal,
+        KindSeen::ReplayOfForbiddenKind,
+        KindSeen::IgnoredWidening,
+        KindSeen::ForbiddenKindWithEndedTerm,
+        KindSeen::DryRun,
+        KindSeen::Conflict,
+    ] {
+        assert!(
+            seen.get(&outcome).copied().unwrap_or(0) > 0,
+            "{outcome:?} never occurred: {seen:?}"
+        );
+    }
+    let handed: BTreeSet<ActionKindName> = world
+        .desktop
+        .handed_actions()
+        .iter()
+        .map(|action| action.kind().name())
+        .collect();
+    assert_eq!(
+        handed,
+        kind_set(&ActionKindName::ALL),
+        "the run handed each kind to the desktop at least once: {seen:?}"
+    );
+}
+
+#[test]
+fn it_42_four_threads_with_disjoint_kinds_hand_the_desktop_only_the_kinds_each_was_granted() {
+    behind_the_watchdog(four_threads_with_disjoint_kinds);
+}
+
+/// The whole threaded case of IT-42: four clients granted {click}, {type}, {scroll} and no kind
+/// race for the lease; as holder, each sends one live action per turn, cycling through the three
+/// kinds.
+fn four_threads_with_disjoint_kinds(deadline: std::time::Instant) {
+    /// The turns as the lease's holder each thread takes: two per kind.
+    const ROUNDS: usize = 6;
+    /// Each live action a thread sent, with its kind.
+    type Outcomes = Vec<(ActionKindName, Value)>;
+    let sets: [&[ActionKindName]; 4] = [
+        &[ActionKindName::Click],
+        &[ActionKindName::Type],
+        &[ActionKindName::Scroll],
+        &[],
+    ];
+    let world = World::new();
+    let broker = world.broker(McpConfig::default(), sets.len());
+    let connections: Vec<BrokerConnection> = sets
+        .iter()
+        .map(|kinds| broker.connect(Some(allowing(Some(kinds)))).unwrap())
+        .collect();
+    let barrier = std::sync::Barrier::new(sets.len());
+    let results: Vec<(BrokerConnection, Outcomes)> = std::thread::scope(|scope| {
+        let handles: Vec<_> = connections
+            .into_iter()
+            .enumerate()
+            .map(|(thread, mut conn)| {
+                let barrier = &barrier;
+                scope.spawn(move || {
+                    barrier.wait();
+                    let mut live = Vec::new();
+                    // A round is one turn as holder. A waiter asks again without losing its place.
+                    // The holder releases after each attempt. Check the recorded live outcomes after the joins.
+                    while live.len() < ROUNDS {
+                        assert!(
+                            std::time::Instant::now() < deadline,
+                            "thread {thread} ran out of time"
+                        );
+                        let _ = conn.acquire();
+                        let whole = observe_with(&mut conn, json!({}));
+                        let holds =
+                            lease_of(&whole).is_some_and(|lease| lease["state"] == "holder");
+                        if holds {
+                            let page = whole["structuredContent"].clone();
+                            let kind = ActionKindName::ALL[live.len() % 3];
+                            let id = format!("h{thread}-{}", live.len());
+                            let response = act(&mut conn, of_kind(kind, &page, &id, true));
+                            assert_no_screen_text(&response);
+                            live.push((kind, response));
+                            conn.release().expect("the holder releases");
+                        } else {
+                            std::thread::yield_now();
+                        }
+                    }
+                    (conn, live)
+                })
+            })
+            .collect();
+        handles.into_iter().map(|h| h.join().unwrap()).collect()
+    });
+
+    for ((conn, live), kinds) in results.iter().zip(sets) {
+        for (kind, response) in live {
+            if kinds.contains(kind) {
+                assert!(
+                    reports_input(response),
+                    "{:?}: its own {kind:?} must report input: {response}",
+                    conn.client()
+                );
+            } else {
+                assert!(
+                    refused_by_kind(response),
+                    "{:?}: a {kind:?} outside its kinds must be refused by kind: {response}",
+                    conn.client()
+                );
+            }
+        }
+    }
+    // Each kind is granted to exactly one client, which delivered it twice.
+    let handed = world.desktop.handed_actions();
+    for kind in ActionKindName::ALL {
+        assert_eq!(
+            handed
+                .iter()
+                .filter(|action| action.kind().name() == kind)
+                .count(),
+            ROUNDS / 3,
+            "{kind:?} handed to the desktop"
+        );
+    }
+    assert_eq!(handed.len(), ROUNDS, "six actions reached the desktop");
     for (conn, _) in results {
         conn.close();
     }
