@@ -32,16 +32,17 @@
 //!    and no values (ADR-0040, decision 7).
 //!
 //!    A grant may also carry a delivery budget, a term and the action kinds it allows (ADR-0040,
-//!    proposed). Each client has a [`GrantLedger`] from its admission, the term's start: every
-//!    grant read at a call lowers its ceilings to the meet of what was read so far, never raises
-//!    them, and it counts the client's results that reported input. At this step, with the
+//!    proposed). Each client has a [`GrantLedger`] from its admission, the term's start. A grant
+//!    read at a call is met with the stored ceilings and cannot raise them. The ledger also
+//!    counts the client's results that reported input. At this step, with the
 //!    call's one instant, a client whose term has ended is served under [`Grant::default`], and
 //!    one whose budget is spent under its grant without live input. A grant read with no kinds
 //!    limit, or no grant read, leaves the kinds ceiling as it was; before any set was read there
 //!    is none.
 //! 5. `observe_screen` publishes a new snapshot only for the holder, or for any client while
 //!    nobody holds the lease; any other client gets the published page served again for it,
-//!    or `STALE_SNAPSHOT` when nothing is published. `execute_action`, in this order:
+//!    or `STALE_SNAPSHOT` when nothing is published. After lease settlement and the grant read,
+//!    `execute_action` dispatches in this order:
 //!    1. a client's own retry, a request identifier its journal holds, goes to the engine
 //!       without a kind, term, budget or lease refusal from this dispatch: the engine answers it
 //!       from the journal (a replay, or `REQUEST_CONFLICT` for other arguments) and never
@@ -57,16 +58,18 @@
 //!    5. only then does it reach the gate, and the result is counted in the client's ledger
 //!       when it reported input.
 //!
-//!    Each refusal of this dispatch names its limit and is not journaled. Neither a dry run, a
-//!    retry nor a refusal spends anything. `get_engine_metrics` is answered as by the stdio
-//!    server.
+//!    Each refusal of this dispatch names its limit and is not journaled. Dry runs, retries
+//!    and refusals do not debit the client's delivery budget. The kind-refusal branch does not
+//!    spend the published snapshot. Normal lease settlement runs first, and a lease transfer
+//!    can already have spent the snapshot before the kind refusal. The stdio server and the
+//!    broker answer the same get_engine_metrics tool.
 //!
 //! The broker uses the call's entry instant for both limits. Its one lock covers the grant read,
 //! the checks, the engine call and the debit, so two new actions cannot both spend a budget of one.
 //! An action admitted before the term ends runs without a term recheck, including between the two
-//! phases of a type. Responses carry no numeric budget or term. A refusal names the limit. The
-//! kinds check is made once, at the entry of the tool call, for the action's one kind: a `type`
-//! in two phases is refused before its focusing click or not at all.
+//! phases of a type. Responses carry no numeric budget or term. A refusal names the limit.
+//! The kinds check is made at the entry of the tool call for the action's one kind. A kind
+//! refusal of a two-phase type happens before its focus click.
 //!
 //! Responses have the stdio server's shape, with one addition in `_meta`: on `observe_screen`
 //! and `execute_action`, when the request carried `lease` or more than one client is connected,
@@ -1006,7 +1009,7 @@ impl Backend for Member {
                 tools::action(&refused_before_the_gate(&request, KIND_NOT_GRANTED), None)
             }
             // A dry run of an allowed kind goes to the engine without a term, budget or lease
-            // refusal from this dispatch, and spends nothing.
+            // refusal from this dispatch. This branch does not debit the client's delivery budget.
             ToolCall::Act(request) if request.dry_run => {
                 let result = engine.execute_action_for(self.client, &request);
                 tools::action(&result, engine.last_action_timings())
@@ -1187,8 +1190,11 @@ impl Drop for BrokerConnection {
 
 #[cfg(test)]
 mod tests {
-    use ommatix_adapter_sim::{FixtureDesktop, FixtureScene};
+    use ommatix_adapter_sim::{FixtureDesktop, FixtureScene, confirmed};
+    use ommatix_application::contract::ActionKindName;
     use ommatix_application::{LocalPolicy, ManualClock, NoAccessibility};
+    use ommatix_domain::bbox::BBox;
+    use ommatix_domain::fusion::Role;
     use serde_json::json;
 
     use super::*;
@@ -1202,9 +1208,8 @@ mod tests {
         }
     }
 
-    /// IT-40, the arm of K4: a member whose client entry the broker no longer holds (as between
-    /// a leave and that member's last call) is refused every kind before the engine, a dry run
-    /// included. The public API reaches no such call, so the test removes the entry itself.
+    /// IT-40 checks all three kinds in both modes after removing the connected member's client
+    /// entry in the fixture.
     #[test]
     fn it_40_a_member_whose_client_entry_is_gone_is_refused_every_kind_dry_runs_included() {
         let clock = Arc::new(ManualClock::new());
@@ -1264,5 +1269,105 @@ mod tests {
             0,
             "nothing reached the desktop"
         );
+    }
+
+    #[test]
+    fn it_40_kind_refusals_leave_each_refused_identifier_unknown_to_the_clients_journal() {
+        let clock = Arc::new(ManualClock::new());
+        let mut scene = FixtureScene::new(320, 200);
+        let bbox = |x0, y0, x1, y1| BBox::new(x0, y0, x1, y1).expect("a valid box");
+        scene.add_control(confirmed(Role::Button, bbox(10.0, 10.0, 130.0, 40.0)));
+        scene.add_control(confirmed(Role::Input, bbox(10.0, 70.0, 220.0, 100.0)));
+        let desktop = FixtureDesktop::new(scene, clock.clone());
+        let ports = Ports {
+            capturer: Box::new(desktop.capturer()),
+            detector: Box::new(desktop.detector()),
+            recognizer: Box::new(desktop.recognizer()),
+            accessibility: Box::new(NoAccessibility),
+            actuator: Box::new(desktop.actuator()),
+            policy: Arc::new(Operator),
+            clock,
+        };
+        let broker = Broker::new(
+            EngineConfig::new("kinds-unit"),
+            ports,
+            McpConfig::default(),
+            Duration::from_secs(2),
+            2,
+        )
+        .expect("a valid broker");
+        let click_only = Grant {
+            action_kinds: Some(BTreeSet::from([ActionKindName::Click])),
+            ..Grant::default()
+        };
+        let connection = broker.connect(Some(click_only)).expect("a client");
+        let member = connection.member.clone();
+        let client = member.client;
+        let page = member
+            .call_tool("observe_screen", &json!({}))
+            .unwrap_or_else(|_| panic!("the observation is answered"))
+            .structured;
+        let request = |id: &str, action: &str, role: &str, dry_run: bool| {
+            let element = page["elements"]
+                .as_array()
+                .expect("a page")
+                .iter()
+                .find(|element| element["role"] == role)
+                .unwrap_or_else(|| panic!("no {role} on the fixture page"));
+            let mut arguments = json!({
+                "request_id": id, "session_id": page["session_id"],
+                "snapshot_id": page["snapshot_id"], "geometry_epoch": page["geometry_epoch"],
+                "target_id": element["target_id"], "expected_revision": element["revision"],
+                "action": action, "dry_run": dry_run
+            });
+            match action {
+                "type" => arguments["text"] = json!("x"),
+                "scroll" => {
+                    arguments["direction"] = json!("down");
+                    arguments["steps"] = json!(1);
+                }
+                _ => {}
+            }
+            member
+                .call_tool("execute_action", &arguments)
+                .unwrap_or_else(|_| panic!("{id} is answered"))
+                .structured
+        };
+        let knows = |id: &str| {
+            broker
+                .shared
+                .lock()
+                .expect("the lock")
+                .engine
+                .knows_request(client, id)
+        };
+        // Use the same client journal for the permitted control and for each refused identifier.
+        let control = request("control", "click", "button", true);
+        assert!(
+            control["status"] == "simulated",
+            "the permitted click simulates on the fixture page"
+        );
+        assert!(
+            knows("control"),
+            "the permitted control identifier is present in the client's journal"
+        );
+        for (id, action, role, dry_run) in [
+            ("type-live", "type", "input", false),
+            ("type-dry", "type", "input", true),
+            ("scroll-live", "scroll", "button", false),
+            ("scroll-dry", "scroll", "button", true),
+        ] {
+            let refused = request(id, action, role, dry_run);
+            assert!(
+                refused["status"] == "rejected"
+                    && refused["error"]["code"] == "POLICY_DENIED"
+                    && refused["error"]["message"] == KIND_NOT_GRANTED,
+                "the request gets the kind refusal"
+            );
+            assert!(
+                !knows(id),
+                "the refused identifier is absent from the client's journal"
+            );
+        }
     }
 }

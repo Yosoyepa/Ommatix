@@ -45,7 +45,7 @@ use ommatix_adapter_mcp::{
     LEGACY_PROTOCOL_VERSION, MODERN_PROTOCOL_VERSION, McpConfig, McpServer, Profile,
 };
 use ommatix_adapter_sim::{FixtureDesktop, FixtureScene, confirmed};
-use ommatix_application::contract::{ActionKind, ValidatedAction};
+use ommatix_application::contract::{ActionKind, ActionKindName, ValidatedAction};
 use ommatix_application::{
     AccessibilityProvider, AccessibleElement, AccessiblePatterns, AccessibleRead, ActionFreshness,
     Clock, DeliveryReceipt, Engine as ThesisEngine, EngineConfig, Grant, LocalPolicy, ManualClock,
@@ -3941,6 +3941,13 @@ impl GrantsDir {
         .expect("the grants file is written");
     }
 
+    fn listed_kinds(&self) -> Option<BTreeSet<ActionKindName>> {
+        use sha2::{Digest, Sha256};
+        let hash: [u8; 32] = Sha256::digest(SCENARIO_TICKET.as_bytes()).into();
+        ommatix_application::GrantStore::grant(&GrantsFile::new(self.file()), &hash)
+            .and_then(|grant| grant.action_kinds)
+    }
+
     /// The operator withdraws every grant.
     fn withdraw(&self) {
         std::fs::write(self.file(), "").expect("the grants file is written");
@@ -4032,6 +4039,11 @@ fn the_page_shows_the_values(e: &mut Engine) {
 fn the_page_does_not_show_the_values(e: &mut Engine) {
     let cohort = e.cohort();
     assert!(!cohort.shows_values(0), "{}", cohort.page(0));
+}
+
+#[then("su clic real se entrega")]
+fn its_live_click_is_delivered(e: &mut Engine) {
+    its_live_action_is_delivered(e);
 }
 
 #[then("su acción real se entrega")]
@@ -4298,7 +4310,7 @@ fn assert_refused_by_kind(result: &Value) {
 }
 
 #[given(
-    "un motor con el intermediario y un archivo de concesiones que da a un tique permiso para entregar y leer valores sólo con clics"
+    "un motor con el intermediario y un archivo de concesiones que da al tique permiso para entregar acciones y leer valores, y limita sus tipos de acción a clics"
 )]
 fn an_engine_with_a_grant_of_clicks_only(e: &mut Engine) {
     e.cohort = Some(Cohort::with_grants_file_with(
@@ -4308,7 +4320,7 @@ fn an_engine_with_a_grant_of_clicks_only(e: &mut Engine) {
 }
 
 #[given(
-    "un motor con el intermediario y un archivo de concesiones que da a un tique permiso para entregar y leer valores con clics y desplazamientos"
+    "un motor con el intermediario y un archivo de concesiones que da al tique permiso para entregar acciones y leer valores, y limita sus tipos de acción a clics y desplazamientos"
 )]
 fn an_engine_with_a_grant_of_clicks_and_scrolls(e: &mut Engine) {
     e.cohort = Some(Cohort::with_grants_file_with(
@@ -4342,11 +4354,7 @@ fn it_tries_to_type_live_and_simulated(e: &mut Engine) {
 )]
 fn both_types_are_refused_by_kind(e: &mut Engine) {
     let cohort = e.cohort();
-    assert_eq!(
-        cohort.typed.len(),
-        2,
-        "a live and a simulated type were sent"
-    );
+    assert_eq!(cohort.typed.len(), 2, "two type results were recorded");
     for result in &cohort.typed {
         assert_refused_by_kind(result);
     }
@@ -4365,6 +4373,11 @@ fn the_operator_widens_the_kinds(e: &mut Engine) {
     e.cohort().grants().grant_the_ticket_with(
         "action_kinds = [\"click\", \"type\", \"scroll\"]
 ",
+    );
+    let listed = e.cohort().grants().listed_kinds();
+    assert!(
+        listed == Some(BTreeSet::from(ActionKindName::ALL)),
+        "the rewritten grants file lists all three kinds for the scenario ticket"
     );
 }
 
@@ -4386,6 +4399,11 @@ fn the_operator_leaves_only_scrolls(e: &mut Engine) {
     e.cohort().grants().grant_the_ticket_with(
         "action_kinds = [\"scroll\"]
 ",
+    );
+    let listed = e.cohort().grants().listed_kinds();
+    assert!(
+        listed == Some(BTreeSet::from([ActionKindName::Scroll])),
+        "the rewritten grants file lists only scroll for the scenario ticket"
     );
 }
 

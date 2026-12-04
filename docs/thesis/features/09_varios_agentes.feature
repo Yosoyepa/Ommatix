@@ -111,22 +111,22 @@ Característica: Varios agentes sobre un motor con un arrendamiento de entrada
 
   @BDD-78 @RF-19 @IT-40
   Escenario: BDD-78 Un agente al que sólo se le concede hacer clic
-    Dado un motor con el intermediario y un archivo de concesiones que da a un tique permiso para entregar y leer valores sólo con clics
+    Dado un motor con el intermediario y un archivo de concesiones que da al tique permiso para entregar acciones y leer valores, y limita sus tipos de acción a clics
     Y un agente conectado con ese tique
     Cuando intenta escribir en el campo una vez en vivo y otra en simulación
     Entonces sus dos escrituras se rechazan con POLICY_DENIED nombrando los tipos de acción de la concesión sin entregar ningún evento
-    Y su acción real se entrega
+    Y su clic real se entrega
 
   @BDD-79 @RF-19 @IT-41
   Escenario: BDD-79 Ampliar los tipos en el archivo no los amplía para un agente conectado
-    Dado un motor con el intermediario y un archivo de concesiones que da a un tique permiso para entregar y leer valores sólo con clics
+    Dado un motor con el intermediario y un archivo de concesiones que da al tique permiso para entregar acciones y leer valores, y limita sus tipos de acción a clics
     Y un agente conectado con ese tique
     Cuando el operador amplía en el archivo los tipos de acción del tique a los tres
     Entonces su escritura simulada se rechaza con POLICY_DENIED nombrando los tipos de acción de la concesión sin entregar ningún evento
 
   @BDD-80 @RF-19 @IT-41
   Escenario: BDD-80 Un reintento de una acción cuyo tipo dejó de concederse se responde desde el diario
-    Dado un motor con el intermediario y un archivo de concesiones que da a un tique permiso para entregar y leer valores con clics y desplazamientos
+    Dado un motor con el intermediario y un archivo de concesiones que da al tique permiso para entregar acciones y leer valores, y limita sus tipos de acción a clics y desplazamientos
     Y un agente conectado con ese tique que ha entregado un clic real
     Cuando el operador deja en el archivo sólo los desplazamientos para el tique
     Y repite la misma petición

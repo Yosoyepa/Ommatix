@@ -5245,10 +5245,8 @@ fn equal_to_policy_with(kinds: Option<&[ActionKindName]>) -> Grant {
 }
 
 #[test]
-fn it_40_a_grant_of_click_refuses_type_and_scroll_live_and_dry_before_the_engine_and_delivers_a_click()
- {
-    // Two-phase typing with focus reported from the first read: a `type` that reached the engine
-    // would hand a focusing click to the desktop and read focus.
+fn it_40_click_only_refuses_live_and_dry_type_and_scroll_and_delivers_a_click_on_the_same_page() {
+    // In this fixture an otherwise admissible live type can hand a focus click to the desktop and read focus.
     let world = World::phased(0);
     let broker = world.broker(McpConfig::default(), 8);
     let mut conn = broker
@@ -5277,15 +5275,15 @@ fn it_40_a_grant_of_click_refuses_type_and_scroll_live_and_dry_before_the_engine
     assert_eq!(
         broker.retained().unwrap().engine["journal_entries"],
         journaled,
-        "the refusals are not journaled"
+        "the journal entry count did not change"
     );
     assert_eq!(spent_by(&broker, &conn), Some(0));
-    // Not journaled: the same identifier is new again, and is refused again.
+    // Repeat the same arguments and check for the same kind refusal.
     assert!(refused_by_kind(&act(
         &mut conn,
         type_into(&page, "k1", true)
     )));
-    // The refusals did not spend the published snapshot: a live click on that page is delivered.
+    // The live click on the same page still succeeds in this fixture.
     let clicked = act(&mut conn, click(&page, "k5", true));
     assert!(delivered(&clicked), "{clicked}");
     assert_eq!(world.events(), 1);
@@ -5479,7 +5477,7 @@ fn it_41_a_type_delivered_under_click_and_type_replays_after_the_store_narrows_t
 }
 
 #[test]
-fn it_41_a_raise_a_withdrawal_a_relisting_and_a_purge_keep_the_kinds_ceiling_and_a_new_ticket_has_none()
+fn it_41_store_widening_withdrawal_relisting_and_purge_keep_the_ceiling_and_a_new_ticket_can_simulate_type()
  {
     use ActionKindName::{Click, Type};
     let all = Some(&ActionKindName::ALL[..]);
@@ -5516,7 +5514,7 @@ fn it_41_a_raise_a_withdrawal_a_relisting_and_a_purge_keep_the_kinds_ceiling_and
     assert!(!world.operator.purge_pending(), "the purge was honoured");
     let purged = act(&mut conn, type_into(&page, "w6", false));
     assert!(refused_by_kind(&purged), "a purge: {purged}");
-    // A new ticket is a new client, with no kinds ceiling.
+    // Admit a new ticket whose grant lists all three kinds and check that it simulates type.
     grants.set(&ticket(2), Some(allowing(all)));
     let mut second = broker.admit(ticket(2).into_bytes()).unwrap();
     let page = observe(&mut second);
@@ -5593,6 +5591,74 @@ fn it_41_a_forbidden_kind_on_a_spent_snapshot_is_refused_by_kind_and_an_allowed_
 }
 
 #[test]
+fn it_41_a_kind_refusal_at_lease_expiry_leaves_the_page_spent_only_when_the_lease_transfers_in_the_fixture()
+ {
+    const LEASE: Duration = Duration::from_millis(100);
+    for (case, queued) in [("queued waiter", true), ("no waiter", false)] {
+        // Use two clients in both cases. Only the transfer case puts the click-only client in the queue.
+        let world = World::new();
+        let broker = Broker::new(
+            EngineConfig::new(SESSION),
+            world.ports(),
+            McpConfig::default(),
+            LEASE,
+            8,
+        )
+        .expect("a valid broker");
+        let mut first = broker.connect(Some(full())).unwrap();
+        let mut second = broker
+            .connect(Some(allowing(Some(&[ActionKindName::Click]))))
+            .unwrap();
+        assert!(
+            first.acquire() == Ok(Acquired::Renewed { number: 1 }),
+            "{case}: the first client holds the initial lease"
+        );
+        if queued {
+            assert!(
+                second.acquire() == Ok(Acquired::Queued { position: 1 }),
+                "{case}: the second client is first in the lease queue"
+            );
+        }
+        // Publish the page while the first client still holds the lease.
+        let page = observe(&mut first);
+        world.advance(LEASE);
+        // At the lease deadline the refused type is the first tool call to settle expiry.
+        let refused = act_result(&mut second, type_into(&page, "x1", false));
+        assert!(
+            refused_by_kind(&refused["structuredContent"]),
+            "{case}: the simulated type gets the kind refusal: {refused}"
+        );
+        let lease = lease_of(&refused);
+        assert!(
+            lease.is_some(),
+            "{case}: the kind refusal includes a lease report"
+        );
+        let expected = if queued { "holder" } else { "none" };
+        assert!(
+            lease.is_some_and(|lease| lease["state"] == expected),
+            "{case}: the kind refusal reports the expected lease standing: {refused}"
+        );
+        // Probe the same page after the refusal with a permitted simulated click and a fresh identifier.
+        let click_result = act(&mut second, click(&page, "x2", false));
+        if queued {
+            assert!(
+                code(&click_result) == Some("STALE_SNAPSHOT"),
+                "{case}: the permitted click on the same page is stale after the transfer: {click_result}"
+            );
+        } else {
+            assert!(
+                click_result["status"] == "simulated",
+                "{case}: the permitted click on the same page still simulates after expiry without a transfer: {click_result}"
+            );
+        }
+        assert!(
+            world.events() == 0,
+            "{case}: the two requests hand no actions to the desktop"
+        );
+    }
+}
+
+#[test]
 fn it_41_a_handed_grant_is_limited_by_its_kinds_and_a_client_without_a_grant_simulates_each_kind() {
     let rig = rig();
     let mut handed = rig.connect(Some(allowing(Some(&[ActionKindName::Scroll]))));
@@ -5665,13 +5731,13 @@ impl Kinded {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
 enum KindSeen {
-    Delivered,
+    ReportedInput,
     LiveKindRefusal,
     DryKindRefusal,
     ReplayOfForbiddenKind,
     IgnoredWidening,
     ForbiddenKindWithEndedTerm,
-    DryRun,
+    Simulated,
     Conflict,
     Other,
 }
@@ -5700,7 +5766,7 @@ fn random_grant(rng: &mut Rng) -> Grant {
 
 #[test]
 #[allow(clippy::too_many_lines)] // one generated run: each kind of step beside its prediction
-fn it_42_generated_steps_match_the_kinds_ceiling_and_no_forbidden_kind_is_simulated_or_handed() {
+fn it_42_generated_steps_check_new_results_and_desktop_handoffs_against_the_kinds_ceiling() {
     const STEPS: usize = 8_000;
     const SLOTS: usize = 4;
     let world = World::new();
@@ -5872,7 +5938,11 @@ fn it_42_generated_steps_match_the_kinds_ceiling_and_no_forbidden_kind_is_simula
                         }
                         None if !live => {
                             assert!(!refused_by_the_broker(&response), "step {step}");
-                            KindSeen::DryRun
+                            if response["status"] == "simulated" {
+                                KindSeen::Simulated
+                            } else {
+                                KindSeen::Other
+                            }
                         }
                         None if slot.account.term_ended(now) => {
                             assert!(
@@ -5909,14 +5979,13 @@ fn it_42_generated_steps_match_the_kinds_ceiling_and_no_forbidden_kind_is_simula
                                 );
                                 slot.account.spent += 1;
                                 reported += 1;
-                                KindSeen::Delivered
+                                KindSeen::ReportedInput
                             } else {
                                 KindSeen::Other
                             }
                         }
                     };
-                    // What the engine answered is in the client's journal; the broker's refusals
-                    // are not.
+                    // Keep recent engine results for the generated retries and conflicts. Skip broker refusals.
                     if known.is_none() && !refused_by_the_broker(&response) {
                         slot.recent.push((arguments, response, kind));
                         if slot.recent.len() > 8 {
@@ -5946,13 +6015,13 @@ fn it_42_generated_steps_match_the_kinds_ceiling_and_no_forbidden_kind_is_simula
         "the generated run did not check every step"
     );
     for outcome in [
-        KindSeen::Delivered,
+        KindSeen::ReportedInput,
         KindSeen::LiveKindRefusal,
         KindSeen::DryKindRefusal,
         KindSeen::ReplayOfForbiddenKind,
         KindSeen::IgnoredWidening,
         KindSeen::ForbiddenKindWithEndedTerm,
-        KindSeen::DryRun,
+        KindSeen::Simulated,
         KindSeen::Conflict,
     ] {
         assert!(
@@ -5974,7 +6043,7 @@ fn it_42_generated_steps_match_the_kinds_ceiling_and_no_forbidden_kind_is_simula
 }
 
 #[test]
-fn it_42_four_threads_with_disjoint_kinds_hand_the_desktop_only_the_kinds_each_was_granted() {
+fn it_42_four_threads_check_each_clients_results_and_desktop_handoffs() {
     behind_the_watchdog(four_threads_with_disjoint_kinds);
 }
 
@@ -5986,12 +6055,8 @@ fn four_threads_with_disjoint_kinds(deadline: std::time::Instant) {
     const ROUNDS: usize = 6;
     /// Each live action a thread sent, with its kind.
     type Outcomes = Vec<(ActionKindName, Value)>;
-    let sets: [&[ActionKindName]; 4] = [
-        &[ActionKindName::Click],
-        &[ActionKindName::Type],
-        &[ActionKindName::Scroll],
-        &[],
-    ];
+    use ActionKindName::{Click, Scroll, Type};
+    let sets: [&[ActionKindName]; 4] = [&[Click], &[Type], &[Scroll], &[]];
     let world = World::new();
     let broker = world.broker(McpConfig::default(), sets.len());
     let connections: Vec<BrokerConnection> = sets
@@ -6002,9 +6067,11 @@ fn four_threads_with_disjoint_kinds(deadline: std::time::Instant) {
     let results: Vec<(BrokerConnection, Outcomes)> = std::thread::scope(|scope| {
         let handles: Vec<_> = connections
             .into_iter()
+            .zip(sets)
             .enumerate()
-            .map(|(thread, mut conn)| {
+            .map(|(thread, (mut conn, kinds))| {
                 let barrier = &barrier;
+                let desktop = world.desktop.clone();
                 scope.spawn(move || {
                     barrier.wait();
                     let mut live = Vec::new();
@@ -6023,8 +6090,26 @@ fn four_threads_with_disjoint_kinds(deadline: std::time::Instant) {
                             let page = whole["structuredContent"].clone();
                             let kind = ActionKindName::ALL[live.len() % 3];
                             let id = format!("h{thread}-{}", live.len());
+                            let before = desktop.handed_actions().len();
                             let response = act(&mut conn, of_kind(kind, &page, &id, true));
                             assert_no_screen_text(&response);
+                            let after = desktop.handed_actions();
+                            if kinds.contains(&kind) {
+                                assert!(
+                                    after.len() == before + 1,
+                                    "an allowed turn adds one desktop handoff"
+                                );
+                                let observed = after[before].kind().name();
+                                assert!(
+                                    observed == kind,
+                                    "the desktop handoff has the requested kind"
+                                );
+                            } else {
+                                assert!(
+                                    after.len() == before,
+                                    "a kind refusal adds no desktop handoff"
+                                );
+                            }
                             live.push((kind, response));
                             conn.release().expect("the holder releases");
                         } else {
@@ -6055,7 +6140,7 @@ fn four_threads_with_disjoint_kinds(deadline: std::time::Instant) {
             }
         }
     }
-    // Each kind is granted to exactly one client, which delivered it twice.
+    // Check the aggregate handoff totals for this fixture.
     let handed = world.desktop.handed_actions();
     for kind in ActionKindName::ALL {
         assert_eq!(

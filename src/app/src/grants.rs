@@ -14,7 +14,7 @@
 //! window_pin = 1234567
 //! delivery_budget = 20      # results that report input, from admission; 0 = observe only
 //! term_ms = 600000          # the broker checks this term at the entry of the tool call
-//! action_kinds = ["click"]  # the only kinds this client may ask for, live or as a dry run
+//! action_kinds = ["click"]  # the action kinds listed by this grant
 //! [grant.window_classes]
 //! "notepad.exe" = ["Notepad"]
 //! ```
@@ -29,8 +29,9 @@
 //!
 //! `action_kinds` is an optional list of the exact names `click`, `type` and `scroll`, the
 //! contract's action names. Absent, it sets no limit in the file: every kind the contract has, a
-//! kind added by a later contract included. `[]` allows no kind: the broker then refuses every
-//! action, a dry run included. Repeated names count once. A string instead of a list, a number,
+//! kind added by a later contract included. When read, an empty list sets the kinds ceiling to
+//! the empty set. It bars all requests new to the client's journal by kind, including dry runs.
+//! Repeated names count once. A string instead of a list, a number,
 //! a name in another case (`"Click"`), an unknown name (`"drag"`) or an empty string makes the
 //! whole file invalid. For a connected client the broker keeps the intersection of every list it
 //! read at a tool call: an edit can narrow the kinds, never widen them.
