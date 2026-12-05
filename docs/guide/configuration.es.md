@@ -97,7 +97,7 @@ opción de la línea de órdenes relaja `[safety]`. El archivo se comprueba de f
   aplicarse o que nombra el escritorio, la barra de tareas o `applicationframehost.exe`); y valores que este binario no puede cumplir: un `platform` distinto de
   `windows`, un `snapshot_policy`
   distinto de `strict`, un `profile` distinto de `2026-07-28` (el perfil legacy se habilita
-  con `legacy_enabled`), un `transport` distinto de `stdio`, `allow_destructive = true`,
+  con `legacy_enabled`), un `transport` distinto de `stdio` o `pipe`, `pipe` en un binario sin `broker-pipe`, fuera de Windows o con `legacy_enabled`, un `pipe_name` o `grants_file` sin `pipe`, `allow_destructive = true`,
   `allow_screenshots_to_client = true`, `[models] detector_path`, `detector_sha256`,
   `ocr_path` u `ocr_sha256` (los pesos se declaran en el manifiesto del modelo), un detector
   configurado a medias o con hashes mal formados (abajo) y `[cache] persist = true`.
@@ -162,7 +162,7 @@ El servidor MCP expone tres herramientas, con los schemas JSON del dossier:
 
 | Herramienta | Hace |
 |---|---|
-| `observe_screen` | Observa la pantalla y devuelve una página del snapshot nuevo: `session_id`, `snapshot_id`, `geometry_epoch`, elementos con `target_id`, `revision`, rol, etiqueta y accionabilidad, nunca coordenadas; `query`, `limit` y un `cursor` atado al snapshot |
+| `observe_screen` | Observa la pantalla y devuelve una página del snapshot nuevo: `session_id`, `snapshot_id`, `geometry_epoch`, elementos con `target_id`, `revision`, rol, etiqueta y accionabilidad, nunca coordenadas; `query`, `limit` y un `cursor` atado al snapshot; un `lease` opcional (`acquire` o `release`) se acepta y no hace nada en este servidor de un solo agente |
 | `execute_action` | `click`, `type` o `scroll` sobre un `target_id` en una revisión esperada; dry run por defecto; devuelve `simulated`, `rejected`, `input_delivered`, `effect_observed` o `indeterminate` |
 | `get_engine_metrics` | Modo, observaciones, acciones rechazadas y entregadas, regiones pendientes, si hay modelos cargados |
 
@@ -171,5 +171,27 @@ Los errores del dominio vuelven como resultados de herramienta con `isError: tru
 `_meta` del resultado: los tiempos por etapa bajo `io.ommatix/timings` y si la evidencia de
 accesibilidad es completa bajo `io.ommatix/accessibility` (`observe_screen`), y los tiempos
 por etapa de la acción bajo `io.ommatix/action_timings` (`execute_action`).
+
+Por defecto el ejecutable sirve a un solo agente por stdio, y todo lo anterior es ese camino. En
+el adaptador MCP existe un intermediario que permite a varios agentes compartir un motor con un
+arrendamiento de entrada y una concesión por cliente, detrás de las propuestas
+[ADR-0039](../adr/0039-several-agents-through-one-engine-with-an-input-lease.md) y
+[ADR-0040](../adr/0040-task-scoped-grants-narrower-than-the-local-policy.md). El ejecutable
+lo sirve por un tubo con nombre local (propuesta [ADR-0043](../adr/0043-local-named-pipe-transport-for-several-clients.md))
+**sólo** en Windows, **sólo** en un binario compilado con `--features broker-pipe` y **sólo**
+con estas claves, apagadas o vacías por defecto:
+
+| Clave | Significado | Por defecto |
+|---|---|---|
+| `[mcp] transport` | `stdio`, o `pipe`: `serve` sirve el intermediario por el tubo y nada por stdio; se rechaza con `legacy_enabled` o `--legacy` | `stdio` |
+| `[mcp] pipe_name` | el nombre del tubo tras `\\.\pipe\`, 1–128 letras ASCII, dígitos, `-`, `_`, `.`; vacío: `ommatix-` y el nombre del usuario en minúsculas, sin otros caracteres (`serve` y `attach` lo derivan igual). Un motor por nombre: otro nombre permite otro motor, y el nombre por defecto no se aísla por usuario ni por sesión (los nombres de tubo son un solo espacio para la máquina) | vacío |
+| `[safety] grants_file` | Archivo del operador, con una tabla `[[grant]]` por hash de tique. El intermediario lo lee en cada llamada de herramienta del cliente con tique. Un archivo que falta, no vale o no es regular no aporta concesión. Enteros opcionales: `delivery_budget`, de 0 a 4294967295 acciones en vivo nuevas cuyo resultado informa de entrada, y `term_ms`, de 0 a 9223372036854775807 milisegundos desde la admisión. Lista opcional `action_kinds` con los nombres exactos `click`, `type` y `scroll`: omitirla no fija un límite de tipos en ese archivo; `[]` impide admitir peticiones nuevas por tipo, incluida una simulación. Una forma o un nombre no admitidos invalidan el archivo entero. Una clave ausente no fija un límite en el archivo. Cada lectura puede bajar los techos de un cliente conectado, también sus tipos de acción. El plazo se comprueba a la entrada de una acción en vivo nueva y no interrumpe una acción ya admitida. Mantenga el archivo en un disco local fijo. Una apertura, una consulta de metadatos o del tipo de manejador, o una lectura puede bloquear a todos los clientes mientras se detenga el sistema de archivos. | vacío: ningún cliente con tique tiene concesión |
+
+El anfitrión MCP de cada agente lanza entonces `ommatix attach --config <archivo> [--ticket-file <archivo>]`,
+que retransmite su stdio al tubo y no arranca ningún motor. Un agente sin concesión válida
+observa sin valores y no entrega nada. No se ha validado con un segundo usuario local, un proceso
+elevado, un anfitrión MCP real ni la cadena MSVC; los pasos, la forma del archivo de concesiones
+y los códigos de salida de `attach`, con las condiciones de su salida, y los de `serve` cuando el oyente del tubo se detiene o el sistema le niega con acceso denegado la primera instancia del nombre (7; la causa habitual es que otro proceso ya tiene ese nombre), están en la
+[guía de instalación](../thesis/S4_INSTALACION_Y_REVERSION.md) §7.1.
 
 Véase [control del operador](live-input.es.md) para la parada, purga y alcance por ventanas.
