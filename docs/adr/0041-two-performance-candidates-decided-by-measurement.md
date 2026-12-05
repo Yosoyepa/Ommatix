@@ -5,8 +5,8 @@
 - **Approval:** Pending. Draft written by an AI agent at the owner's request. Nothing was measured
   for it; it proposes what to measure and the rule that would decide. On 2026-11-24 an AI agent
   (Claude) brought the mosaic's margin rule in step with the geometry built for it, under the
-  owner's delegation; that rule is for the owner to confirm. The geometry exists unwired on a
-  local branch; nothing calls it.
+  owner's delegation; that rule is for the owner to confirm. The geometry exists unwired in the
+  domain crate; nothing calls it.
 
 ## Context
 
@@ -110,7 +110,7 @@ observation, those of a full read taken at the same instant.
 - A: the paired measurement of ADR-0030 repeated with each variant; equality of detections on the
   evaluation set; a deterministic test that the mosaic maps boxes back exactly, drops detections
   that enter a margin and keeps one that fills its tile, on synthetic frames. The geometry and
-  that test exist, unwired and with no identifier, on the local branch `feat/mosaic-layout`
+  that test exist, unwired and with no identifier, in the domain crate
   (`src/domain/src/mosaic.rs`: `plan_mosaic` packs the regions in shelves with a margin,
   `MosaicLayout::to_frame` maps a detection back or discards it, and the test
   `a_detection_filling_its_tile_is_kept_and_one_quarter_pixel_more_is_not` pins the edge rule).
@@ -140,5 +140,5 @@ para las regiones de un plan, y reutilizar la evidencia de accesibilidad donde n
 píxel, sin alargar nunca su vigencia. Antes de ambos, medir en qué se van esos 117 ms. En el
 mosaico se descarta la detección que entra en un margen y se conserva la que coincide con el borde
 de su tesela sin entrar en él, porque la regla de adopción exige igualdad con el bucle por región;
-lo decidió un agente por delegación y lo confirma el responsable. La geometría existe en una rama
-local, sin conectar y sin medir.
+lo decidió un agente por delegación y lo confirma el responsable. La geometría existe en el crate
+de dominio, sin conectar y sin medir.
