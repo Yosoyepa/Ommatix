@@ -391,6 +391,51 @@ pub enum ActionKind {
     },
 }
 
+impl ActionKind {
+    /// The action's kind without its payload. The `match` has no wildcard arm, so a new
+    /// variant does not compile until it has a name.
+    #[must_use]
+    pub const fn name(&self) -> ActionKindName {
+        match self {
+            Self::Click => ActionKindName::Click,
+            Self::Type { .. } => ActionKindName::Type,
+            Self::Scroll { .. } => ActionKindName::Scroll,
+        }
+    }
+}
+
+/// The name of an action's kind, without its payload: the vocabulary of the grants file's
+/// `action_kinds` and of the broker's check (ADR-0040, proposed). The names are the contract's
+/// `execute_action.action` values (chapter 07).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash)]
+pub enum ActionKindName {
+    Click,
+    Type,
+    Scroll,
+}
+
+impl ActionKindName {
+    /// Every kind of the contract, each once.
+    pub const ALL: [ActionKindName; 3] = [Self::Click, Self::Type, Self::Scroll];
+
+    /// The contract's name of the kind: `"click"`, `"type"` or `"scroll"`.
+    #[must_use]
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Click => "click",
+            Self::Type => "type",
+            Self::Scroll => "scroll",
+        }
+    }
+
+    /// The kind named exactly `name`, case-sensitive and with no surrounding space; `None` for
+    /// any other string.
+    #[must_use]
+    pub fn from_name(name: &str) -> Option<Self> {
+        Self::ALL.into_iter().find(|kind| kind.as_str() == name)
+    }
+}
+
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub enum ExpectedEffect {
     #[default]
@@ -450,6 +495,13 @@ impl ActionResult {
 
     pub const fn verified(&self) -> bool {
         self.status.verified()
+    }
+
+    /// Whether this result reported input, or may have: delivered, or `indeterminate` with or
+    /// without `delivered`. The one predicate (D11) by which the journal keeps a result for the
+    /// session and by which the broker spends a grant's delivery budget (ADR-0040, proposed).
+    pub fn reported_input(&self) -> bool {
+        self.delivered || self.status == ActionStatus::Indeterminate
     }
 }
 
@@ -536,6 +588,67 @@ mod tests {
                 "{code:?}"
             );
         }
+    }
+
+    // ---- UT-96: the closed vocabulary of action kinds ----
+
+    /// The message of every UT-96 failure: a kind added to the contract is a decision first.
+    const ADD_A_KIND: &str = "a new action kind changes the contract: ADR-0040 must first decide \
+                              whether a grant without action_kinds allows it (question Q1 of \
+                              unit U4d-2)";
+
+    #[test]
+    fn ut_96_the_action_kind_names_are_the_contracts_three_each_once_and_round_trip() {
+        assert_eq!(
+            ActionKindName::ALL.map(ActionKindName::as_str),
+            ["click", "type", "scroll"],
+            "{ADD_A_KIND}"
+        );
+        let distinct: std::collections::BTreeSet<ActionKindName> =
+            ActionKindName::ALL.into_iter().collect();
+        assert_eq!(distinct.len(), ActionKindName::ALL.len(), "{ADD_A_KIND}");
+        for kind in ActionKindName::ALL {
+            assert_eq!(
+                ActionKindName::from_name(kind.as_str()),
+                Some(kind),
+                "{ADD_A_KIND}"
+            );
+        }
+    }
+
+    #[test]
+    fn ut_96_from_name_refuses_case_space_empty_and_unknown_names() {
+        for name in [
+            "Click", "CLICK", "Type", "Scroll", " click", "click ", "click\n", "", "drag", "kind",
+            "clicks",
+        ] {
+            assert_eq!(ActionKindName::from_name(name), None, "{name:?}");
+        }
+    }
+
+    #[test]
+    fn ut_96_each_action_kind_variant_has_its_own_name() {
+        let named = [
+            (ActionKind::Click, ActionKindName::Click),
+            (
+                ActionKind::Type {
+                    text: "x".to_owned(),
+                },
+                ActionKindName::Type,
+            ),
+            (
+                ActionKind::Scroll {
+                    direction: ScrollDirection::Down,
+                    steps: 1,
+                },
+                ActionKindName::Scroll,
+            ),
+        ];
+        for (kind, name) in &named {
+            assert_eq!(kind.name(), *name, "{kind:?}: {ADD_A_KIND}");
+        }
+        let listed: Vec<ActionKindName> = named.iter().map(|(_, name)| *name).collect();
+        assert_eq!(listed, ActionKindName::ALL, "{ADD_A_KIND}");
     }
 
     #[test]
