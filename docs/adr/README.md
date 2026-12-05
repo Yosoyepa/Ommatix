@@ -68,6 +68,7 @@ continuity abstain with a new ID and a recorded reason. ADR-0027, accepted the s
 | [0041](0041-two-performance-candidates-decided-by-measurement.md) | Measure two performance candidates before adopting either: one inference for several regions, and accessibility evidence reused between observations | Proposed (2026-11-22); draft, nothing measured |
 | [0042](0042-formal-model-as-a-third-oracle.md) | Keep a machine-checked model of the core algorithms as a third oracle, tied to the code by generated tests | Proposed (2026-11-22); the three tests exist, the model is outside the repository |
 | [0043](0043-local-named-pipe-transport-for-several-clients.md) | Serve several clients over a local named pipe, through a safe wrapper crate and a synchronous loop | Proposed (2026-11-24); implemented behind the `broker-pipe` feature and the pipe switch, both off by default; supervised checks not run |
+| [0044](0044-a-visual-change-does-not-verify-typed-text.md) | Report a visual change after `type` as delivered, never verified | Proposed (2026-11-26); amends a consequence of ADR-0018; 0039 to 0043 are proposals on branches not yet merged |
 
 The twelve ADRs written while the repository was bootstrapped, before the dossier was
 consolidated, are archived in [`bootstrap/`](bootstrap/README.md) as B0001–B0012. They
