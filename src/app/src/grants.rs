@@ -14,6 +14,7 @@
 //! window_pin = 1234567
 //! delivery_budget = 20      # results that report input, from admission; 0 = observe only
 //! term_ms = 600000          # the broker checks this term at the entry of the tool call
+//! action_kinds = ["click"]  # the action kinds listed by this grant
 //! [grant.window_classes]
 //! "notepad.exe" = ["Notepad"]
 //! ```
@@ -25,6 +26,15 @@
 //! The broker samples the term for a new live call at entry, measured from admission. The term
 //! does not interrupt a call that has passed that check. A connected client's ceilings take the
 //! meet of each grant read at a tool call and can only go down.
+//!
+//! `action_kinds` is an optional list of the exact names `click`, `type` and `scroll`, the
+//! contract's action names. Absent, it sets no limit in the file: every kind the contract has, a
+//! kind added by a later contract included. When read, an empty list sets the kinds ceiling to
+//! the empty set. It bars all requests new to the client's journal by kind, including dry runs.
+//! Repeated names count once. A string instead of a list, a number,
+//! a name in another case (`"Click"`), an unknown name (`"drag"`) or an empty string makes the
+//! whole file invalid. For a connected client the broker keeps the intersection of every list it
+//! read at a tool call: an edit can narrow the kinds, never widen them.
 //!
 //! For each grant lookup from the broker, [`GrantsFile`] opens the file once, reads at most
 //! [`MAX_GRANTS_FILE_BYTES`] plus one byte, parses it and returns the grant whose hash matches,
@@ -45,6 +55,7 @@ use std::io::Read;
 use std::path::{Path, PathBuf};
 use std::time::Duration;
 
+use ommatix_application::contract::ActionKindName;
 use ommatix_application::{Grant, GrantStore, WindowPin};
 use serde::Deserialize;
 
@@ -78,8 +89,8 @@ pub enum GrantsProblem {
     Unreadable,
     /// The file is larger than [`MAX_GRANTS_FILE_BYTES`].
     TooLarge,
-    /// Not valid TOML of the grants file's form: a syntax error, an unknown key, a missing key or
-    /// a value of the wrong type.
+    /// Not valid TOML of the grants file's form: a syntax error, an unknown key, a missing key, a
+    /// value of the wrong type or an `action_kinds` name that is not `click`, `type` or `scroll`.
     NotTheForm,
     /// A `ticket_sha256` that is not 64 hexadecimal characters.
     MalformedHash,
@@ -105,8 +116,9 @@ impl fmt::Display for GrantsProblem {
             Self::NotTheForm => {
                 "it is not a list of [[grant]] tables with exactly the keys ticket_sha256, \
                  applications, deliver_input, read_values and, optionally, window_classes, \
-                 window_pin, delivery_budget (an integer from 0 to 4294967295) and term_ms (an \
-                 integer from 0 to 9223372036854775807)"
+                 window_pin, delivery_budget (an integer from 0 to 4294967295), term_ms (an \
+                 integer from 0 to 9223372036854775807) and action_kinds (a list of the names \
+                 click, type and scroll)"
             }
             Self::MalformedHash => "a ticket_sha256 is not 64 hexadecimal characters",
             Self::DuplicateHash => "two grants have the same ticket_sha256",
@@ -130,7 +142,7 @@ struct GrantsText {
     grant: Vec<Entry>,
 }
 
-/// One `[[grant]]`: the four keys every grant states, and the four optional limits.
+/// One `[[grant]]`: the four keys every grant states, and the five optional limits.
 #[derive(Deserialize)]
 #[serde(deny_unknown_fields)]
 struct Entry {
@@ -146,6 +158,8 @@ struct Entry {
     delivery_budget: Option<u32>,
     #[serde(default)]
     term_ms: Option<u64>,
+    #[serde(default)]
+    action_kinds: Option<Vec<String>>,
 }
 
 /// A name the gate could match: non-empty, at most 256 characters, no control character.
@@ -175,6 +189,17 @@ impl Entry {
         if self.term_ms.is_some_and(|term| term > MAX_TERM_MS) {
             return Err(GrantsProblem::NotTheForm);
         }
+        // Every name exact, or the whole file is invalid; repeated names collapse.
+        let action_kinds = match self.action_kinds {
+            None => None,
+            Some(names) => Some(
+                names
+                    .iter()
+                    .map(|name| ActionKindName::from_name(name))
+                    .collect::<Option<BTreeSet<ActionKindName>>>()
+                    .ok_or(GrantsProblem::NotTheForm)?,
+            ),
+        };
         let hash = parse_sha256(&self.ticket_sha256).ok_or(GrantsProblem::MalformedHash)?;
         let applications: BTreeSet<String> = self.applications.into_iter().collect();
         let names_valid = applications.iter().all(|a| valid_name(a))
@@ -196,6 +221,7 @@ impl Entry {
             read_values: self.read_values,
             delivery_budget: self.delivery_budget,
             term: self.term_ms.map(Duration::from_millis),
+            action_kinds,
         };
         Ok((hash, grant))
     }
@@ -370,6 +396,7 @@ mod tests {
                 read_values: true,
                 delivery_budget: None,
                 term: None,
+                action_kinds: None,
             }
         );
         // Upper-case hexadecimal names the same hash; an empty file lists nothing.
@@ -657,17 +684,120 @@ mod tests {
     }
 
     #[test]
-    fn ut_76_keys_for_action_kinds_are_refused_with_the_whole_file() {
+    fn ut_76_near_spellings_of_action_kinds_are_refused_with_the_whole_file() {
         assert_every_key_voids_the_file(
             "kinds",
             &[
-                "action_kinds",
+                "kind",
                 "kinds",
                 "action_kind",
+                "action_types",
+                "allowed_kinds",
+                "actionKinds",
+                "action-kinds",
+                "ActionKinds",
                 "actions",
                 "allowed_actions",
             ],
         );
+    }
+
+    #[test]
+    fn ut_76_action_kinds_at_the_top_level_voids_the_whole_file() {
+        let dir = Dir::new("kinds-top");
+        for value in ["[\"click\"]", "[]", "1", "\"click\""] {
+            let text = format!("action_kinds = {value}\n{}", entry(&hash(1), ""));
+            assert_eq!(
+                parse(&text).err(),
+                Some(GrantsProblem::NotTheForm),
+                "{text}"
+            );
+            let store = GrantsFile::new(dir.write(text.as_bytes()));
+            for ticket in [hash(1), hash(2)] {
+                assert_eq!(store.grant(&ticket), None, "{text}");
+            }
+        }
+    }
+
+    #[test]
+    fn ut_76_action_kinds_answers_the_listed_kinds_none_when_absent_and_no_kind_when_empty() {
+        use ActionKindName::{Click, Scroll, Type};
+        let kinds = |extra: &str| {
+            parse(&entry(&hash(1), extra)).unwrap()[&hash(1)]
+                .action_kinds
+                .clone()
+        };
+        assert_eq!(
+            kinds("action_kinds = [\"click\", \"scroll\"]\n"),
+            Some(BTreeSet::from([Click, Scroll]))
+        );
+        assert_eq!(kinds(""), None, "absent: no limit");
+        assert_eq!(
+            kinds("action_kinds = []\n"),
+            Some(BTreeSet::new()),
+            "empty: no kind"
+        );
+        assert_eq!(
+            kinds("action_kinds = [\"type\", \"click\", \"type\"]\n"),
+            Some(BTreeSet::from([Click, Type])),
+            "repeated names count once"
+        );
+        assert_eq!(
+            kinds("action_kinds = [\"click\", \"type\", \"scroll\"]\n"),
+            Some(BTreeSet::from([Click, Type, Scroll]))
+        );
+        // The other keys are read as before beside it.
+        let grant = parse(&entry(
+            &hash(1),
+            "delivery_budget = 2\naction_kinds = [\"type\"]\n",
+        ))
+        .unwrap()
+        .remove(&hash(1))
+        .unwrap();
+        assert_eq!(grant.delivery_budget, Some(2));
+        assert_eq!(grant.action_kinds, Some(BTreeSet::from([Type])));
+        // Through the file, as the broker asks it.
+        let dir = Dir::new("kinds-valid");
+        let text = entry(&hash(1), "action_kinds = [\"click\"]\n");
+        let store = GrantsFile::new(dir.write(text.as_bytes()));
+        assert_eq!(
+            store.grant(&hash(1)).and_then(|g| g.action_kinds),
+            Some(BTreeSet::from([Click]))
+        );
+    }
+
+    #[test]
+    fn ut_76_an_action_kinds_value_of_another_form_voids_the_whole_file() {
+        let refused = [
+            "action_kinds = \"click\"\n",
+            "action_kinds = 1\n",
+            "action_kinds = [1]\n",
+            "action_kinds = [\"Click\"]\n",
+            "action_kinds = [\"CLICK\"]\n",
+            "action_kinds = [\" click\"]\n",
+            "action_kinds = [\"click \"]\n",
+            "action_kinds = [\"drag\"]\n",
+            "action_kinds = [\"\"]\n",
+            "action_kinds = [\"click\", \"drag\"]\n",
+            "action_kinds = [[\"click\"]]\n",
+            "action_kinds = true\n",
+            "action_kinds = { click = true }\n",
+        ];
+        let dir = Dir::new("kinds-invalid");
+        for extra in refused {
+            // The listed ticket and a second, valid grant are both voided.
+            let text = format!("{}{}", entry(&hash(1), extra), entry(&hash(2), ""));
+            assert_eq!(
+                parse(&text).err(),
+                Some(GrantsProblem::NotTheForm),
+                "{extra}"
+            );
+            let store = GrantsFile::new(dir.write(text.as_bytes()));
+            for ticket in [hash(1), hash(2)] {
+                assert_eq!(store.grant(&ticket), None, "{extra}");
+            }
+            assert_eq!(store.count(), Err(GrantsProblem::NotTheForm), "{extra}");
+        }
     }
 
     #[test]

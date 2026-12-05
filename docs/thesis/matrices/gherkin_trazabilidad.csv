@@ -73,3 +73,6 @@ BDD-71,RF-20,IT-23,features/09_varios_agentes.feature,Una concesión retirada de
 BDD-72,RF-19,IT-37,features/09_varios_agentes.feature,Un agente con un presupuesto de una entrega,EJECUTADO_SOBRE_CONTRATO_S3_DOBLE
 BDD-74,RF-19,IT-38,features/09_varios_agentes.feature,Una concesión cuyo plazo terminó,EJECUTADO_SOBRE_CONTRATO_S3_DOBLE
 BDD-77,RF-19,IT-37,features/09_varios_agentes.feature,Subir el presupuesto en el archivo no devuelve entregas,EJECUTADO_SOBRE_CONTRATO_S3_DOBLE
+BDD-78,RF-19,IT-40,features/09_varios_agentes.feature,Un agente al que sólo se le concede hacer clic,EJECUTADO_SOBRE_CONTRATO_S3_DOBLE
+BDD-79,RF-19,IT-41,features/09_varios_agentes.feature,Ampliar los tipos en el archivo no los amplía para un agente conectado,EJECUTADO_SOBRE_CONTRATO_S3_DOBLE
+BDD-80,RF-19,IT-41,features/09_varios_agentes.feature,Un reintento de una acción cuyo tipo dejó de concederse se responde desde el diario,EJECUTADO_SOBRE_CONTRATO_S3_DOBLE

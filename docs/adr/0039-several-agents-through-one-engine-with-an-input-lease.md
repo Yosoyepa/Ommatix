@@ -96,13 +96,13 @@ first written against, no public way to serve the published page again without o
      the published snapshot again, per client and without capturing, needs an engine method that
      the commit this ADR was first written against does not have; it is `Engine::serve_published`
      on a local branch (see "What exists").
-   - **A dry run needs no lease.** A client without the lease may dry-run on the shared page. A
-     dry run delivers nothing, reads no policy and spends nothing (`act.rs`, lines 329–331), so
-     refusing it would only hide what the client already knows. It still meets every check that
-     comes before that line today: the snapshot must be the current, unspent one (lines 294–298),
-     and the target's age bound of ADR-0025 applies (line 327). Once the holder delivers, or the
-     lease passes to another client, the shared page is spent and a dry run on it is refused with
-     `STALE_SNAPSHOT`, as now.
+   - **A dry run needs no lease.** A client without the lease may submit a new simulated request
+     on the shared page for a kind its ceiling allows (ADR-0040, decisions 6 and 11). The engine's
+     dry-run path delivers nothing, returns before its actuation-policy checks and spends no
+     budget (`act.rs`, lines 352–354). The engine still checks that the snapshot is current and
+     unspent (lines 319–322) and applies the target age bound of ADR-0025 (line 350). A new
+     simulated request of an allowed kind that reaches the engine's snapshot check receives
+     `STALE_SNAPSHOT` for a spent page.
 
    With several clients connected and no holder, any client's observation publishes a snapshot,
    as today, and no client delivers: a live action always needs the lease.
@@ -271,7 +271,9 @@ elevated) are ADR-0043's.
   needs a bound and a test, in the manner of ADR-0034.
 - A non-holder plans on a page that may be as old as the lease term. Its `age_ms` says so, and
   `io.ommatix/lease` says that the page is the shared one.
-- A client may dry-run but may not act; a dry run on a spent shared page is refused, as today.
+- A client without the lease may simulate a new request of a kind its ceiling allows on the
+  current unspent shared page, subject to the engine's dry-run checks (ADR-0040). Live input still
+  requires the lease.
 - What a client observed outlives its connection while other clients remain; only the last
   disconnect or the operator's purge deletes it.
 - A named pipe is new attack surface; its bounds, its dependencies and its licences are
@@ -396,7 +398,7 @@ the broker's lock leaves the broker closed to every request).
 
 On 2026-11-24 the executable in this branch served one client on stdio. There was no transport for the broker, no `attach` mode or transport switch, and no grants file or tickets. Grants had only their policy-shaped limits. The research record of lease grants and refusals and the dossier's multi-agent documentation were still pending.
 
-Later work added the optional pipe transport, `attach` and the switch in ADR-0043, and the grants file and tickets in ADR-0040. The `feat/grant-limits` branch adds the delivery budget and term. The action-kind and region limits and the research record remain pending.
+Later work added the optional pipe transport, `attach` and the switch in ADR-0043, and the grants file and tickets in ADR-0040. The `feat/grant-limits` branch adds the delivery budget and term, and the `feat/grant-kinds` branch the action kinds. The region limit and the research record remain pending.
 
 ## Reversibility
 
@@ -435,8 +437,10 @@ termina. La clave `io.ommatix/lease` de `_meta` dice si el cliente lo tiene, esp
 número, el lugar en la cola y si la página es la compartida, con su edad, que es la `age_ms` de la
 propia página; un cliente solo que nunca envía `lease` recibe las respuestas de hoy byte a byte.
 Quien espera puede salir de la cola con `release`. El reintento de una petición propia se responde
-desde el diario aunque se haya perdido el arrendamiento, sin entregar nada. Quien no lo tiene
-recibe la página publicada y puede hacer simulaciones. Con un solo cliente el
+desde el diario aunque se haya perdido el arrendamiento, sin entregar nada. Quien no tiene el
+arrendamiento recibe la página publicada y puede simular peticiones nuevas de los tipos que
+permite su techo, si la página sigue vigente y sin gastar y la petición pasa las comprobaciones
+del motor (ADR-0040). Con un solo cliente el
 arrendamiento es implícito; con el intermediario encendido las concesiones de ADR-0040 rigen
 siempre. Lo que observó un cliente que se fue se conserva hasta que se va el último o el operador
 purga; el motor se purga al irse el último cliente. El operador arranca el único motor con el
