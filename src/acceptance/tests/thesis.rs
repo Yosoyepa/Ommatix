@@ -17,7 +17,17 @@
 //! which no test drives. BDD-36 and BDD-37 (ADR-0020) show the operator's scope on windows
 //! over the same double: it attests the class and handle of the foreground window and of
 //! the window under the click, and the engine refuses the desktop, the taskbar and a
-//! window the operator did not record; BDD-37 uses the product's pin file.
+//! window the operator did not record; BDD-37 uses the product's pin file. BDD-63..67
+//! (ADR-0039 and ADR-0040, proposed) put several agents on one engine through the broker of
+//! the MCP adapter, over the same kind of double: one input lease asked for with the `lease`
+//! argument of `observe_screen` and reported in `_meta`, each client under its own grant.
+//! BDD-68..71 (ADR-0040 and ADR-0043, proposed) admit those agents by the ticket handshake, on
+//! in-memory streams, with their grants read from the product's grants file
+//! ([`GrantsFile`]) in a temporary directory, at each tool call for the ticket. BDD-72, BDD-74
+//! and BDD-77 give that file's grant a budget or term. BDD-74 advances the world's manual clock.
+//! BDD-78 to BDD-80 give that file's grant an `action_kinds` list and edit it in the file.
+//! The executable serves the broker only on a Windows build with `broker-pipe` and the switch on.
+//! The pipe is tested in the MCP adapter and the app.
 
 // cucumber passes captured step parameters by value.
 #![allow(clippy::needless_pass_by_value)]
@@ -25,17 +35,20 @@
 use std::collections::BTreeSet;
 use std::path::PathBuf;
 use std::sync::{Arc, Mutex, PoisonError};
+use std::time::Duration;
 
 use cucumber::{World, given, then, when};
+use ommatix::grants::GrantsFile;
 use ommatix::policy::ConfigPolicy;
 use ommatix_adapter_mcp::{
-    Connection, LEGACY_PROTOCOL_VERSION, MODERN_PROTOCOL_VERSION, McpConfig, McpServer, Profile,
+    Admission, Broker, BrokerConnection, BrokerError, Connection, LEASE_META_KEY,
+    LEGACY_PROTOCOL_VERSION, MODERN_PROTOCOL_VERSION, McpConfig, McpServer, Profile,
 };
 use ommatix_adapter_sim::{FixtureDesktop, FixtureScene, confirmed};
-use ommatix_application::contract::{ActionKind, ValidatedAction};
+use ommatix_application::contract::{ActionKind, ActionKindName, ValidatedAction};
 use ommatix_application::{
     AccessibilityProvider, AccessibleElement, AccessiblePatterns, AccessibleRead, ActionFreshness,
-    Clock, DeliveryReceipt, Engine as ThesisEngine, EngineConfig, LocalPolicy, ManualClock,
+    Clock, DeliveryReceipt, Engine as ThesisEngine, EngineConfig, Grant, LocalPolicy, ManualClock,
     NoAccessibility, OsActuator, PolicyStore, PortError, Ports, TopLevelWindow, VerifyParams,
     WindowOpacity,
 };
@@ -68,7 +81,9 @@ const IMPLEMENTED: &[&str] = &[
     "BDD-28", "BDD-29", "BDD-30", "BDD-31", "BDD-32", "BDD-33", "BDD-34", "BDD-35", "BDD-36",
     "BDD-37", "BDD-38", "BDD-39", "BDD-40", "BDD-41", "BDD-42", "BDD-43", "BDD-44", "BDD-45",
     "BDD-46", "BDD-47", "BDD-48", "BDD-49", "BDD-50", "BDD-51", "BDD-52", "BDD-53", "BDD-54",
-    "BDD-55", "BDD-56", "BDD-57", "BDD-58", "BDD-59", "BDD-60", "BDD-61", "BDD-62",
+    "BDD-55", "BDD-56", "BDD-57", "BDD-58", "BDD-59", "BDD-60", "BDD-61", "BDD-62", "BDD-63",
+    "BDD-64", "BDD-65", "BDD-66", "BDD-67", "BDD-68", "BDD-69", "BDD-70", "BDD-71", "BDD-72",
+    "BDD-73", "BDD-74", "BDD-77", "BDD-78", "BDD-79", "BDD-80",
 ];
 
 #[derive(Debug, Default, World)]
@@ -99,6 +114,8 @@ struct Engine {
     icon: Option<IconMatch>,
     agent: Option<Agent>,
     index: CandidateScene,
+    /// Several agents on one engine through the broker (BDD-63..BDD-67).
+    cohort: Option<Cohort>,
 }
 
 fn bx(x0: f64, y0: f64, x1: f64, y1: f64) -> BBox {
@@ -977,6 +994,9 @@ struct Typing {
     reads: usize,
     /// `click`, `focus` (one per read) and `keys`, in order.
     log: Vec<&'static str>,
+    /// The desktop on which the keys paint a mark in the field (BDD-73): the screen changes
+    /// after the keys. `None`: the keys change nothing on the screen.
+    repaint_after_keys: Option<FixtureDesktop>,
 }
 
 fn lock_typing(typing: &Mutex<Typing>) -> std::sync::MutexGuard<'_, Typing> {
@@ -988,7 +1008,8 @@ fn lock_typing(typing: &Mutex<Typing>) -> std::sync::MutexGuard<'_, Typing> {
 /// hands the foreground to another application) and reports every event of a click
 /// (button down and up) as inserted, but it records what it is handed through the
 /// fixture desktop and sends nothing to the OS. It never changes the screen, so no action
-/// has a visible effect.
+/// has a visible effect, except keys whose scenario asks them to paint a mark in the field
+/// (`Typing::repaint_after_keys`).
 struct LiveDouble(
     Box<dyn OsActuator>,
     Arc<Mutex<Foreground>>,
@@ -1089,6 +1110,10 @@ impl OsActuator for LiveDouble {
         let mut typing = lock_typing(&self.2);
         assert!(typing.clicked, "keys need the focusing click first");
         typing.log.push("keys");
+        if let Some(desktop) = &typing.repaint_after_keys {
+            // A mark inside the field of `an_accessible_field_of_an_allowed_window`.
+            desktop.update(|scene| scene.add_word("h", bx(115.0, 48.0, 125.0, 62.0)));
+        }
         // "hola": a press and a release per character.
         Ok(DeliveryReceipt {
             submitted: 8,
@@ -2618,6 +2643,50 @@ fn the_keys_follow_the_click_and_the_confirmed_focus(e: &mut Engine) {
     assert_eq!(agent.metric("delivered_actions"), 1);
 }
 
+#[when("el agente escribe esperando un cambio visual y la pantalla cambia después de las teclas")]
+fn the_agent_types_and_the_screen_changes_after_the_keys(e: &mut Engine) {
+    let agent = e.agent();
+    {
+        let mut typing = lock_typing(&agent.typing);
+        typing.focus = Some((name_field(), Some(0)));
+        typing.repaint_after_keys = Some(agent.desktop.clone());
+    }
+    let mut args = agent.live_type_args(agent.target(), "bdd73-type", "hola");
+    args["expected_effect"] = json!("visual_change");
+    agent.recorded_args = Some(args.clone());
+    agent.tool_result("execute_action", args);
+}
+
+#[then("se informa input_delivered sin verificar y el cambio visto, nunca effect_observed")]
+fn a_typed_visual_change_is_delivered_not_verified(e: &mut Engine) {
+    let agent = e.agent();
+    // `tool_result` already checked it against the dossier's output schema.
+    let outcome = agent.last_response()["result"]["structuredContent"].clone();
+    assert_eq!(outcome["status"], "input_delivered", "{outcome}");
+    assert_eq!(outcome["input_delivered"], true);
+    assert_eq!(
+        outcome["verified"], false,
+        "a change does not verify the text"
+    );
+    assert_eq!(
+        outcome["observed_effect"], "visual_change",
+        "what was seen is said"
+    );
+    assert!(outcome.get("error").is_none(), "{outcome}");
+    assert_eq!(
+        lock_typing(&agent.typing).log,
+        ["click", "focus", "keys"],
+        "the click, the focus confirmed, the keys once"
+    );
+    assert_eq!(agent.metric("delivered_actions"), 1);
+    // The same request again: the stored answer, and nothing sent again.
+    let args = agent.recorded_args.clone().expect("the request was kept");
+    let again = agent.tool_result("execute_action", args);
+    assert_eq!(again["structuredContent"], outcome);
+    assert_eq!(lock_typing(&agent.typing).log.len(), 3, "no new event");
+    assert_eq!(agent.metric("delivered_actions"), 1);
+}
+
 #[when("el agente escribe y el foco del teclado no llega al campo antes del plazo")]
 fn the_agent_types_and_focus_never_arrives(e: &mut Engine) {
     e.agent().type_with_focus_after(None, "bdd35-type");
@@ -3378,4 +3447,1026 @@ fn the_action_is_delivered_and_the_snapshot_is_spent(e: &mut Engine) {
         "STALE_SNAPSHOT"
     );
     assert_eq!(agent.desktop.handed_actions().len(), 1);
+}
+
+// ---- BDD-63..BDD-67: several agents on one engine through the broker (ADR-0039, proposed) ----
+
+/// A value only the screen shows: the page of a client without a grant must not carry it.
+const SHARED_VALUE: &str = "Obsidiana-42";
+
+/// A window with a button and an input that holds a value.
+fn shared_desktop_scene() -> FixtureScene {
+    let mut scene = FixtureScene::new(320, 200);
+    scene.add_control(confirmed(Role::Button, bx(10.0, 10.0, 130.0, 40.0)));
+    scene.add_word("Guardar", bx(15.0, 15.0, 125.0, 35.0));
+    scene.add_control(confirmed(Role::Input, bx(10.0, 70.0, 220.0, 100.0)));
+    scene.add_word(SHARED_VALUE, bx(15.0, 75.0, 215.0, 95.0));
+    scene
+}
+
+/// The operator's consent to live input on [`ALLOWED_APP`], values allowed.
+fn shared_desktop_policy() -> LocalPolicy {
+    LocalPolicy {
+        include_values: true,
+        ..live_policy()
+    }
+}
+
+/// A grant that permits everything the operator's policy allows.
+fn delivering_grant() -> Grant {
+    Grant {
+        applications: BTreeSet::from([ALLOWED_APP.to_owned()]),
+        deliver_input: true,
+        read_values: true,
+        ..Grant::default()
+    }
+}
+
+/// A simulated desktop and the ports of an engine over it, with the [`LiveDouble`] actuator.
+fn shared_desktop_ports() -> (FixtureDesktop, Ports) {
+    let (desktop, ports, _clock) = shared_desktop_ports_with_clock();
+    (desktop, ports)
+}
+
+/// [`shared_desktop_ports`], with the manual clock the engine and the broker read.
+fn shared_desktop_ports_with_clock() -> (FixtureDesktop, Ports, Arc<ManualClock>) {
+    let clock = Arc::new(ManualClock::new());
+    let desktop = FixtureDesktop::new(shared_desktop_scene(), clock.clone());
+    let ports = Ports {
+        capturer: Box::new(desktop.capturer()),
+        detector: Box::new(desktop.detector()),
+        recognizer: Box::new(desktop.recognizer()),
+        accessibility: Box::new(NoAccessibility),
+        actuator: Box::new(LiveDouble(
+            Box::new(desktop.actuator()),
+            Arc::new(Mutex::new(Foreground::default())),
+            Arc::new(Mutex::new(Typing::default())),
+        )),
+        policy: Arc::new(FixedPolicy(shared_desktop_policy())),
+        clock: clock.clone(),
+    };
+    (desktop, ports, clock)
+}
+
+/// Several MCP clients on one engine through the broker, over a simulated desktop and the
+/// [`LiveDouble`]; and, for BDD-67, the stdio server over a twin desktop.
+struct Cohort {
+    desktop: FixtureDesktop,
+    broker: Broker,
+    agents: Vec<BrokerConnection>,
+    /// Each agent's last observation page (`structuredContent`).
+    pages: Vec<Option<Value>>,
+    /// Each agent's last tool result.
+    results: Vec<Option<Value>>,
+    /// A delivered request and its result, kept to retry it (BDD-66).
+    recorded: Option<(Value, Value)>,
+    /// The stdio server's connection over a twin desktop, and every pair of response lines.
+    stdio: Option<(FixtureDesktop, Connection)>,
+    pairs: Vec<(Option<String>, Option<String>)>,
+    next_id: u64,
+    /// `get_engine_metrics.observations` when the scenario started counting.
+    observations: Option<Value>,
+    /// The operator's grants file, for agents admitted by ticket (BDD-68..BDD-71).
+    grants: Option<GrantsDir>,
+    /// The clock the engine and the broker read, when the scenario moves it (BDD-74).
+    clock: Option<Arc<ManualClock>>,
+    /// The results of the `type` attempts a scenario sent, in order (BDD-78).
+    typed: Vec<Value>,
+}
+
+impl std::fmt::Debug for Cohort {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("Cohort")
+            .field("agents", &self.agents.len())
+            .field("pages", &self.pages)
+            .field("results", &self.results)
+            .finish_non_exhaustive()
+    }
+}
+
+impl Cohort {
+    fn new(grants: Vec<Option<Grant>>) -> Self {
+        let (desktop, ports) = shared_desktop_ports();
+        let broker = Broker::new(
+            EngineConfig::new(SESSION),
+            ports,
+            McpConfig::default(),
+            Duration::from_secs(2),
+            8,
+        )
+        .expect("a valid broker");
+        let agents: Vec<BrokerConnection> = grants
+            .into_iter()
+            .map(|grant| broker.connect(grant).expect("the agent is admitted"))
+            .collect();
+        let n = agents.len();
+        Self {
+            desktop,
+            broker,
+            agents,
+            pages: vec![None; n],
+            results: vec![None; n],
+            recorded: None,
+            stdio: None,
+            pairs: Vec::new(),
+            next_id: 0,
+            observations: None,
+            grants: None,
+            clock: None,
+            typed: Vec::new(),
+        }
+    }
+
+    fn line(&mut self, name: &str, arguments: &Value) -> String {
+        self.next_id += 1;
+        json!({ "jsonrpc": "2.0", "id": self.next_id, "method": "tools/call",
+                "params": { "_meta": modern_meta(), "name": name, "arguments": arguments } })
+        .to_string()
+    }
+
+    /// One tool call by agent `who`; the result, checked against the dossier's schemas.
+    fn call(&mut self, who: usize, name: &str, arguments: &Value) -> Value {
+        let line = self.line(name, arguments);
+        let reply = self.agents[who]
+            .connection()
+            .handle_message(line.as_bytes())
+            .expect("a request gets a response");
+        let response: Value = serde_json::from_str(&reply).expect("replies are JSON");
+        let result = response["result"].clone();
+        let schema = match (name, result["isError"] == true) {
+            ("observe_screen", true) => "tool_error.output",
+            ("observe_screen", false) => "observe_screen.output",
+            ("execute_action", _) => "execute_action.output",
+            _ => "get_engine_metrics.output",
+        };
+        assert_schema(schema, &result["structuredContent"]);
+        if let Some(lease) = result["_meta"].get(LEASE_META_KEY) {
+            assert_schema("lease.meta", lease);
+        }
+        self.results[who] = Some(result.clone());
+        result
+    }
+
+    fn observe(&mut self, who: usize, arguments: &Value) -> Value {
+        let result = self.call(who, "observe_screen", arguments);
+        if result["isError"] != true {
+            self.pages[who] = Some(result["structuredContent"].clone());
+        }
+        result
+    }
+
+    fn page(&self, who: usize) -> Value {
+        self.pages[who].clone().expect("the agent has observed")
+    }
+
+    /// A click on the button of `page`.
+    fn click(page: &Value, request_id: &str, live: bool) -> Value {
+        let button = page["elements"]
+            .as_array()
+            .expect("a page")
+            .iter()
+            .find(|e| e["role"] == "button")
+            .expect("a button");
+        json!({
+            "request_id": request_id,
+            "session_id": page["session_id"],
+            "snapshot_id": page["snapshot_id"],
+            "geometry_epoch": page["geometry_epoch"],
+            "target_id": button["target_id"],
+            "expected_revision": button["revision"],
+            "action": "click",
+            "dry_run": !live
+        })
+    }
+
+    fn act(&mut self, who: usize, arguments: &Value) -> Value {
+        self.call(who, "execute_action", arguments)["structuredContent"].clone()
+    }
+
+    fn observations(&mut self) -> Value {
+        self.call(0, "get_engine_metrics", &json!({}))["structuredContent"]["observations"].clone()
+    }
+
+    fn events(&self) -> usize {
+        self.desktop.handed_actions().len()
+    }
+
+    /// The lease `_meta` of agent `who`'s last result.
+    fn lease(&self, who: usize) -> Value {
+        self.results[who].as_ref().expect("a result")["_meta"][LEASE_META_KEY].clone()
+    }
+}
+
+impl Engine {
+    fn cohort(&mut self) -> &mut Cohort {
+        self.cohort.as_mut().expect("a cohort of agents")
+    }
+}
+
+#[given("dos agentes conectados al mismo motor con concesiones que permiten entregar")]
+fn two_agents_on_one_engine(e: &mut Engine) {
+    e.cohort = Some(Cohort::new(vec![
+        Some(delivering_grant()),
+        Some(delivering_grant()),
+    ]));
+}
+
+#[given("el primero tiene el arrendamiento y ha observado la pantalla")]
+fn the_first_holds_the_lease_and_observed(e: &mut Engine) {
+    let cohort = e.cohort();
+    cohort.observe(0, &json!({ "lease": "acquire" }));
+    assert_eq!(cohort.lease(0)["state"], "holder");
+    assert_eq!(cohort.lease(0)["shared"], false);
+}
+
+#[when("el segundo observa la pantalla")]
+fn the_second_observes(e: &mut Engine) {
+    let cohort = e.cohort();
+    let before = cohort.observations();
+    cohort.observations = Some(before);
+    cohort.observe(1, &json!({}));
+}
+
+#[then(
+    "recibe la página ya publicada, que _meta marca como compartida con su edad, sin que el motor capture"
+)]
+fn it_gets_the_published_page_marked_shared(e: &mut Engine) {
+    let cohort = e.cohort();
+    assert_eq!(cohort.page(1)["snapshot_id"], cohort.page(0)["snapshot_id"]);
+    let lease = cohort.lease(1);
+    assert_eq!(lease["state"], "none", "{lease}");
+    assert_eq!(lease["shared"], true, "{lease}");
+    assert!(lease["age_ms"].is_u64(), "{lease}");
+    let page = cohort.page(1).to_string();
+    assert!(!page.contains("shared") && !page.contains(LEASE_META_KEY));
+    let before = cohort.observations.clone().expect("counted");
+    assert_eq!(cohort.observations(), before, "nothing was observed again");
+}
+
+#[then("su acción real se rechaza con POLICY_DENIED sin entregar ningún evento")]
+fn its_live_action_is_refused_without_the_lease(e: &mut Engine) {
+    let cohort = e.cohort();
+    let page = cohort.page(1);
+    let refused = cohort.act(1, &Cohort::click(&page, "second-live", true));
+    assert_eq!(refused["status"], "rejected", "{refused}");
+    assert_eq!(refused["error"]["code"], "POLICY_DENIED", "{refused}");
+    assert_eq!(refused["input_delivered"], false);
+    assert_eq!(cohort.events(), 0);
+}
+
+#[then("la acción real del primero sobre su página se entrega")]
+fn the_first_delivers_on_its_page(e: &mut Engine) {
+    let cohort = e.cohort();
+    let page = cohort.page(0);
+    let result = cohort.act(0, &Cohort::click(&page, "first-live", true));
+    assert_eq!(result["status"], "input_delivered", "{result}");
+    assert_eq!(cohort.events(), 1);
+}
+
+#[given("el segundo pide el arrendamiento con su observación y queda primero en la espera")]
+fn the_second_asks_and_waits(e: &mut Engine) {
+    let cohort = e.cohort();
+    cohort.observe(1, &json!({ "lease": "acquire" }));
+    let lease = cohort.lease(1);
+    assert_eq!(lease["state"], "waiting", "{lease}");
+    assert_eq!(lease["position"], 1, "{lease}");
+}
+
+#[when("el primero libera el arrendamiento con su observación")]
+fn the_first_releases(e: &mut Engine) {
+    let cohort = e.cohort();
+    cohort.observe(0, &json!({ "lease": "release" }));
+    assert_eq!(cohort.lease(0)["state"], "none");
+}
+
+#[then(
+    "la acción real del segundo sobre la página anterior se rechaza con STALE_SNAPSHOT sin entregar nada y _meta le dice que tiene el arrendamiento"
+)]
+fn the_new_holder_must_observe_first(e: &mut Engine) {
+    let cohort = e.cohort();
+    let page = cohort.page(1);
+    let stale = cohort.act(1, &Cohort::click(&page, "second-stale", true));
+    assert_eq!(stale["error"]["code"], "STALE_SNAPSHOT", "{stale}");
+    assert_eq!(stale["input_delivered"], false);
+    assert_eq!(cohort.events(), 0);
+    let lease = cohort.lease(1);
+    assert_eq!(lease["state"], "holder", "{lease}");
+    assert_eq!(lease["number"], 2, "{lease}");
+}
+
+#[then("tras observar de nuevo su acción real se entrega")]
+fn after_observing_it_delivers(e: &mut Engine) {
+    let cohort = e.cohort();
+    let old = cohort.page(1);
+    cohort.observe(1, &json!({}));
+    let page = cohort.page(1);
+    assert_ne!(page["snapshot_id"], old["snapshot_id"], "a new snapshot");
+    let result = cohort.act(1, &Cohort::click(&page, "second-live", true));
+    assert_eq!(result["status"], "input_delivered", "{result}");
+    assert_eq!(cohort.events(), 1);
+}
+
+#[given("un agente conectado sin concesión al intermediario")]
+fn an_agent_without_a_grant(e: &mut Engine) {
+    e.cohort = Some(Cohort::new(vec![None]));
+}
+
+#[when("observa la pantalla pidiendo valores y solicita un clic real")]
+fn it_observes_with_values_and_clicks(e: &mut Engine) {
+    let cohort = e.cohort();
+    cohort.observe(0, &json!({ "include_values": true }));
+    let page = cohort.page(0);
+    cohort.act(0, &Cohort::click(&page, "ungranted-live", true));
+}
+
+#[then("la página no muestra valores")]
+fn the_page_shows_no_values(e: &mut Engine) {
+    let cohort = e.cohort();
+    let page = cohort.page(0);
+    assert!(
+        !page.to_string().contains(SHARED_VALUE),
+        "no value without a grant: {page}"
+    );
+}
+
+#[then("el clic se rechaza con POLICY_DENIED sin entregar ningún evento")]
+fn the_click_is_refused(e: &mut Engine) {
+    let cohort = e.cohort();
+    let result = cohort.results[0].clone().expect("a result");
+    assert_eq!(
+        result["structuredContent"]["error"]["code"], "POLICY_DENIED",
+        "{result}"
+    );
+    assert_eq!(result["structuredContent"]["input_delivered"], false);
+    assert_eq!(cohort.events(), 0);
+}
+
+#[given("el primero ha entregado un clic real y luego ha perdido el arrendamiento")]
+fn the_first_delivered_then_lost_the_lease(e: &mut Engine) {
+    let cohort = e.cohort();
+    cohort.observe(0, &json!({}));
+    let page = cohort.page(0);
+    let request = Cohort::click(&page, "first-delivered", true);
+    let result = cohort.act(0, &request);
+    assert_eq!(result["status"], "input_delivered", "{result}");
+    cohort.recorded = Some((request, result));
+    cohort.observe(1, &json!({ "lease": "acquire" }));
+    cohort.observe(0, &json!({ "lease": "release" }));
+    cohort.observe(1, &json!({}));
+    assert_eq!(cohort.lease(1)["state"], "holder");
+    assert_eq!(cohort.events(), 1);
+}
+
+#[when("el primero repite la misma petición con el mismo request_id")]
+fn the_first_retries(e: &mut Engine) {
+    let cohort = e.cohort();
+    let (request, _) = cohort.recorded.clone().expect("a delivered request");
+    cohort.act(0, &request);
+}
+
+#[then("recibe el mismo resultado entregado y no se entrega ningún evento nuevo")]
+fn it_gets_its_delivered_result_back(e: &mut Engine) {
+    let cohort = e.cohort();
+    let (_, first) = cohort.recorded.clone().expect("a delivered request");
+    let retry = cohort.results[0].clone().expect("a result");
+    assert_eq!(retry["structuredContent"], first);
+    assert_eq!(retry["structuredContent"]["input_delivered"], true);
+    assert_eq!(cohort.lease(0)["state"], "none");
+    assert_eq!(cohort.events(), 1);
+}
+
+#[then("una petición nueva suya se rechaza con POLICY_DENIED")]
+fn a_new_request_needs_the_lease(e: &mut Engine) {
+    let cohort = e.cohort();
+    let page = cohort.page(1);
+    let refused = cohort.act(0, &Cohort::click(&page, "first-new", true));
+    assert_eq!(refused["error"]["code"], "POLICY_DENIED", "{refused}");
+    assert_eq!(refused["input_delivered"], false);
+    assert_eq!(cohort.events(), 1);
+}
+
+#[given("un agente solo conectado al intermediario con una concesión igual a la política local")]
+fn a_sole_agent_and_the_stdio_server(e: &mut Engine) {
+    let policy = shared_desktop_policy();
+    let equal = Grant {
+        applications: policy.allowed_applications.iter().cloned().collect(),
+        deliver_input: policy.actuation_enabled,
+        read_values: policy.include_values,
+        ..Grant::default()
+    };
+    let mut cohort = Cohort::new(vec![Some(equal)]);
+    let (desktop, ports) = shared_desktop_ports();
+    let server = McpServer::new(
+        ThesisEngine::new(EngineConfig::new(SESSION), ports),
+        McpConfig::default(),
+    );
+    cohort.stdio = Some((desktop, server.connect()));
+    e.cohort = Some(cohort);
+}
+
+#[when("observa la pantalla y actúa sin enviar el argumento lease")]
+fn it_observes_and_acts_without_lease(e: &mut Engine) {
+    /// Sends one tool call to the broker's sole client and to the stdio server.
+    fn both(cohort: &mut Cohort, name: &str, arguments: &Value) -> Value {
+        let line = cohort.line(name, arguments);
+        let broker = cohort.agents[0]
+            .connection()
+            .handle_message(line.as_bytes());
+        let (_, stdio) = cohort.stdio.as_mut().expect("the stdio server");
+        let stdio = stdio.handle_message(line.as_bytes());
+        cohort.pairs.push((broker.clone(), stdio));
+        let response: Value = serde_json::from_str(&broker.expect("a response")).unwrap();
+        response["result"]["structuredContent"].clone()
+    }
+    let cohort = e.cohort();
+    let page = both(cohort, "observe_screen", &json!({ "include_values": true }));
+    both(
+        cohort,
+        "execute_action",
+        &Cohort::click(&page, "dry", false),
+    );
+    both(
+        cohort,
+        "execute_action",
+        &Cohort::click(&page, "live", true),
+    );
+    both(
+        cohort,
+        "execute_action",
+        &Cohort::click(&page, "live", true),
+    );
+    let page = both(cohort, "observe_screen", &json!({ "limit": 1 }));
+    both(
+        cohort,
+        "observe_screen",
+        &json!({ "limit": 1, "cursor": page["next_cursor"] }),
+    );
+    both(cohort, "get_engine_metrics", &json!({}));
+}
+
+#[then("cada respuesta es, byte a byte, la del servidor stdio")]
+fn every_response_is_the_stdio_servers(e: &mut Engine) {
+    let cohort = e.cohort();
+    assert_eq!(cohort.pairs.len(), 7);
+    for (broker, stdio) in &cohort.pairs {
+        assert!(broker.is_some());
+        assert_eq!(broker, stdio);
+    }
+    let (desktop, _) = cohort.stdio.as_ref().expect("the stdio server");
+    assert_eq!(desktop.handed_actions().len(), 1);
+    assert_eq!(cohort.events(), 1, "one delivery, then its replay");
+}
+
+#[then("ninguna lleva el arrendamiento en _meta")]
+fn none_carries_the_lease(e: &mut Engine) {
+    let cohort = e.cohort();
+    for (broker, _) in &cohort.pairs {
+        assert!(
+            !broker
+                .as_deref()
+                .unwrap_or_default()
+                .contains(LEASE_META_KEY),
+            "{broker:?}"
+        );
+    }
+    assert!(
+        cohort.broker.retained().is_some(),
+        "the broker is available"
+    );
+}
+
+// ---- BDD-68..BDD-71: agents admitted by a ticket and the grants file (ADR-0040, ADR-0043) ----
+
+/// The ticket the operator issued in these scenarios (32 to 128 base64url characters).
+const SCENARIO_TICKET: &str = "BDD-ticket_0123456789abcdefghijklmnopq";
+
+/// A directory of the operator's, with the grants file the broker reads; removed at the end.
+#[derive(Debug)]
+struct GrantsDir(PathBuf);
+
+impl GrantsDir {
+    fn new() -> Self {
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        static NEXT: AtomicUsize = AtomicUsize::new(0);
+        let dir = std::env::temp_dir().join(format!(
+            "ommatix-bdd-grants-{}-{}",
+            std::process::id(),
+            NEXT.fetch_add(1, Ordering::SeqCst)
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).expect("a temporary directory");
+        Self(dir)
+    }
+
+    fn file(&self) -> PathBuf {
+        self.0.join("grants.toml")
+    }
+
+    /// Lists [`SCENARIO_TICKET`] with [`delivering_grant`], by the ticket's SHA-256, with
+    /// `extra`, more keys of the same `[[grant]]` (empty for none).
+    fn grant_the_ticket_with(&self, extra: &str) {
+        use sha2::{Digest, Sha256};
+        use std::fmt::Write as _;
+        let hash =
+            Sha256::digest(SCENARIO_TICKET.as_bytes())
+                .iter()
+                .fold(String::new(), |mut hex, b| {
+                    let _ = write!(hex, "{b:02x}");
+                    hex
+                });
+        let grant = delivering_grant();
+        let applications: Vec<String> = grant
+            .applications
+            .iter()
+            .map(|a| format!("\"{a}\""))
+            .collect();
+        std::fs::write(
+            self.file(),
+            format!(
+                "[[grant]]\nticket_sha256 = \"{hash}\"\napplications = [{}]\n\
+                 deliver_input = {}\nread_values = {}\n{extra}",
+                applications.join(", "),
+                grant.deliver_input,
+                grant.read_values
+            ),
+        )
+        .expect("the grants file is written");
+    }
+
+    fn listed_kinds(&self) -> Option<BTreeSet<ActionKindName>> {
+        use sha2::{Digest, Sha256};
+        let hash: [u8; 32] = Sha256::digest(SCENARIO_TICKET.as_bytes()).into();
+        ommatix_application::GrantStore::grant(&GrantsFile::new(self.file()), &hash)
+            .and_then(|grant| grant.action_kinds)
+    }
+
+    /// The operator withdraws every grant.
+    fn withdraw(&self) {
+        std::fs::write(self.file(), "").expect("the grants file is written");
+    }
+}
+
+impl Drop for GrantsDir {
+    fn drop(&mut self) {
+        let _ = std::fs::remove_dir_all(&self.0);
+    }
+}
+
+impl Cohort {
+    /// A broker whose grants come from the operator's grants file, read at every call, with no
+    /// agent connected yet.
+    fn with_grants_file() -> Self {
+        Self::with_grants_file_with("")
+    }
+
+    /// [`Cohort::with_grants_file`], the ticket's grant with `extra` keys.
+    fn with_grants_file_with(extra: &str) -> Self {
+        let grants = GrantsDir::new();
+        grants.grant_the_ticket_with(extra);
+        let (desktop, ports, clock) = shared_desktop_ports_with_clock();
+        let broker = Broker::with_grant_store(
+            EngineConfig::new(SESSION),
+            ports,
+            McpConfig::default(),
+            Duration::from_secs(2),
+            8,
+            Arc::new(GrantsFile::new(grants.file())),
+        )
+        .expect("a valid broker");
+        let mut cohort = Self::new(Vec::new());
+        cohort.desktop = desktop;
+        cohort.broker = broker;
+        cohort.grants = Some(grants);
+        cohort.clock = Some(clock);
+        cohort
+    }
+
+    /// An agent admitted by the handshake `line` (a ticket, or empty for none).
+    fn admit(&mut self, line: &str) -> Result<usize, BrokerError> {
+        let agent = self.broker.admit(line.as_bytes().to_vec())?;
+        self.agents.push(agent);
+        self.pages.push(None);
+        self.results.push(None);
+        Ok(self.agents.len() - 1)
+    }
+
+    fn grants(&self) -> &GrantsDir {
+        self.grants.as_ref().expect("the operator's grants file")
+    }
+
+    /// Whether agent `who`'s last page shows the value of the screen's input.
+    fn shows_values(&self, who: usize) -> bool {
+        self.page(who).to_string().contains(SHARED_VALUE)
+    }
+}
+
+#[given(
+    "un motor con el intermediario y un archivo de concesiones que da a un tique permiso para entregar y leer valores"
+)]
+fn an_engine_with_a_grants_file(e: &mut Engine) {
+    e.cohort = Some(Cohort::with_grants_file());
+}
+
+#[when("un agente se conecta presentando ese tique y observa la pantalla pidiendo valores")]
+fn an_agent_attaches_with_the_ticket_and_observes(e: &mut Engine) {
+    let cohort = e.cohort();
+    let who = cohort.admit(SCENARIO_TICKET).expect("the ticket admits it");
+    cohort.observe(who, &json!({ "include_values": true }));
+}
+
+#[when("un agente se conecta sin tique y observa la pantalla pidiendo valores")]
+fn an_agent_attaches_without_a_ticket_and_observes(e: &mut Engine) {
+    let cohort = e.cohort();
+    let who = cohort.admit("").expect("an empty handshake admits it");
+    cohort.observe(who, &json!({ "include_values": true }));
+}
+
+#[then("la página muestra los valores")]
+fn the_page_shows_the_values(e: &mut Engine) {
+    let cohort = e.cohort();
+    assert!(cohort.shows_values(0), "{}", cohort.page(0));
+}
+
+#[then("la página no muestra los valores")]
+fn the_page_does_not_show_the_values(e: &mut Engine) {
+    let cohort = e.cohort();
+    assert!(!cohort.shows_values(0), "{}", cohort.page(0));
+}
+
+#[then("su clic real se entrega")]
+fn its_live_click_is_delivered(e: &mut Engine) {
+    its_live_action_is_delivered(e);
+}
+
+#[then("su acción real se entrega")]
+fn its_live_action_is_delivered(e: &mut Engine) {
+    let cohort = e.cohort();
+    let page = cohort.page(0);
+    let result = cohort.act(0, &Cohort::click(&page, "ticket-live", true));
+    assert_eq!(result["status"], "input_delivered", "{result}");
+    assert_eq!(cohort.events(), 1);
+}
+
+#[then("su clic real se rechaza con POLICY_DENIED sin entregar ningún evento")]
+fn its_live_action_is_refused_by_policy(e: &mut Engine) {
+    let cohort = e.cohort();
+    let page = cohort.page(0);
+    let result = cohort.act(0, &Cohort::click(&page, "no-ticket-live", true));
+    assert_eq!(result["error"]["code"], "POLICY_DENIED", "{result}");
+    assert_eq!(result["input_delivered"], false);
+    assert_eq!(cohort.events(), 0);
+}
+
+#[given("un agente conectado con ese tique")]
+fn an_agent_attached_with_the_ticket(e: &mut Engine) {
+    let cohort = e.cohort();
+    cohort.admit(SCENARIO_TICKET).expect("the ticket admits it");
+    cohort.observe(0, &json!({ "include_values": true }));
+    assert!(cohort.shows_values(0));
+}
+
+/// Presents [`SCENARIO_TICKET`] on an in-memory stream with a request after it: whether the
+/// broker admitted a client, and what it wrote back.
+fn present_the_ticket_again(cohort: &mut Cohort) -> (Admission, Vec<u8>) {
+    let request = cohort.line("get_engine_metrics", &json!({}));
+    let input = format!("{SCENARIO_TICKET}\n{request}\n");
+    let mut written = Vec::new();
+    let admission = cohort
+        .broker
+        .serve_sync_with_handshake(input.as_bytes(), &mut written)
+        .expect("in-memory streams do not fail");
+    (admission, written)
+}
+
+#[when("otro agente presenta el mismo tique")]
+fn another_agent_presents_the_same_ticket(e: &mut Engine) {
+    let cohort = e.cohort();
+    let (admission, written) = present_the_ticket_again(cohort);
+    cohort.results.push(Some(json!({
+        "admission": format!("{admission:?}"),
+        "written": written.len(),
+    })));
+}
+
+#[then("su conexión se rechaza sin respuesta ni concesión")]
+fn its_connection_is_refused_unanswered(e: &mut Engine) {
+    let cohort = e.cohort();
+    let last = cohort.results.last().cloned().flatten().expect("a record");
+    assert_eq!(
+        last["admission"],
+        format!("{:?}", Admission::Refused(BrokerError::Refused))
+    );
+    assert_eq!(last["written"], 0, "nothing is written back");
+    let state = cohort.broker.retained().expect("the broker is available");
+    assert_eq!(state.clients.len(), 1, "only the first agent is connected");
+}
+
+#[then("el tique sigue rechazado después de que el primero se va")]
+fn the_ticket_stays_refused_after_the_first_leaves(e: &mut Engine) {
+    let cohort = e.cohort();
+    cohort.agents.remove(0).close();
+    let state = cohort.broker.retained().expect("the broker is available");
+    assert!(state.clients.is_empty());
+    let (admission, written) = present_the_ticket_again(cohort);
+    assert_eq!(admission, Admission::Refused(BrokerError::Refused));
+    assert!(written.is_empty(), "{written:?}");
+    assert_eq!(
+        cohort
+            .broker
+            .admit(SCENARIO_TICKET.as_bytes().to_vec())
+            .err(),
+        Some(BrokerError::Refused)
+    );
+}
+
+#[given("un agente conectado con ese tique que ha entregado una acción real")]
+fn an_agent_with_the_ticket_that_delivered(e: &mut Engine) {
+    let cohort = e.cohort();
+    cohort.admit(SCENARIO_TICKET).expect("the ticket admits it");
+    cohort.observe(0, &json!({ "include_values": true }));
+    assert!(cohort.shows_values(0));
+    let page = cohort.page(0);
+    let result = cohort.act(0, &Cohort::click(&page, "before-withdrawal", true));
+    assert_eq!(result["status"], "input_delivered", "{result}");
+    assert_eq!(cohort.events(), 1);
+}
+
+#[when("el operador retira la concesión del archivo")]
+fn the_operator_withdraws_the_grant(e: &mut Engine) {
+    e.cohort().grants().withdraw();
+}
+
+#[then("su siguiente observación no muestra valores")]
+fn its_next_observation_shows_no_values(e: &mut Engine) {
+    let cohort = e.cohort();
+    cohort.observe(0, &json!({ "include_values": true }));
+    assert!(!cohort.shows_values(0), "{}", cohort.page(0));
+}
+
+#[then(
+    "su acción real sobre esa página se rechaza con POLICY_DENIED sin entregar ningún evento nuevo"
+)]
+fn its_live_action_on_that_page_is_refused(e: &mut Engine) {
+    let cohort = e.cohort();
+    let page = cohort.page(0);
+    let result = cohort.act(0, &Cohort::click(&page, "after-withdrawal", true));
+    assert_eq!(result["error"]["code"], "POLICY_DENIED", "{result}");
+    assert_eq!(result["input_delivered"], false);
+    assert_eq!(cohort.events(), 1, "nothing after the withdrawal");
+}
+
+// ---- BDD-72, BDD-74, BDD-77: a grant's delivery budget and term (ADR-0040, proposed) ----
+
+/// Check the rejection code and status, the delivery flag, and the expected words in the message.
+fn assert_refused_naming(result: &Value, limit: &str) {
+    assert_eq!(result["error"]["code"], "POLICY_DENIED", "{result}");
+    assert_eq!(result["status"], "rejected", "{result}");
+    assert_eq!(result["input_delivered"], false, "{result}");
+    let message = result["error"]["message"].as_str().expect("a message");
+    assert!(
+        message.contains(limit) && message.contains("nothing was delivered"),
+        "{message}"
+    );
+}
+
+#[given(
+    "un motor con el intermediario y un archivo de concesiones que da a un tique permiso para entregar y leer valores con un presupuesto de una entrega"
+)]
+fn an_engine_with_a_grant_of_one_delivery(e: &mut Engine) {
+    e.cohort = Some(Cohort::with_grants_file_with("delivery_budget = 1\n"));
+}
+
+#[given(
+    "un motor con el intermediario y un archivo de concesiones que da a un tique permiso para entregar y leer valores con un plazo de un segundo"
+)]
+fn an_engine_with_a_grant_of_one_second(e: &mut Engine) {
+    e.cohort = Some(Cohort::with_grants_file_with("term_ms = 1000\n"));
+}
+
+#[given("un agente conectado con ese tique que ha gastado su presupuesto con una acción real")]
+fn an_agent_that_spent_its_budget(e: &mut Engine) {
+    let cohort = e.cohort();
+    cohort.admit(SCENARIO_TICKET).expect("the ticket admits it");
+    cohort.observe(0, &json!({ "include_values": true }));
+    let page = cohort.page(0);
+    let first = Cohort::click(&page, "budget-first", true);
+    let result = cohort.act(0, &first);
+    assert_eq!(result["status"], "input_delivered", "{result}");
+    assert_eq!(cohort.events(), 1);
+    cohort.recorded = Some((first, result));
+}
+
+#[when("repite la misma petición")]
+fn it_repeats_the_same_request(e: &mut Engine) {
+    let cohort = e.cohort();
+    let (arguments, _) = cohort.recorded.clone().expect("a recorded request");
+    let again = cohort.act(0, &arguments);
+    cohort.results[0] = Some(again);
+}
+
+#[then("recibe el mismo resultado estructurado sin ningún evento nuevo")]
+fn it_gets_the_same_structured_result_and_no_new_event(e: &mut Engine) {
+    let cohort = e.cohort();
+    let (_, first) = cohort.recorded.clone().expect("a recorded request");
+    let again = cohort.results[0].clone().expect("a repeated result");
+    assert_eq!(
+        again, first,
+        "the retry must return the same structured result"
+    );
+    assert_eq!(
+        cohort.events(),
+        1,
+        "the retry must hand no new action to the desktop"
+    );
+}
+
+#[then(
+    "una acción real nueva se rechaza con POLICY_DENIED nombrando el presupuesto sin ningún evento nuevo"
+)]
+fn a_new_live_action_is_refused_naming_the_budget(e: &mut Engine) {
+    let cohort = e.cohort();
+    cohort.observe(0, &json!({ "include_values": true }));
+    let page = cohort.page(0);
+    let result = cohort.act(0, &Cohort::click(&page, "budget-new", true));
+    assert_refused_naming(&result, "budget");
+    assert_eq!(cohort.events(), 1, "nothing after the budget was spent");
+}
+
+#[then("una acción simulada sigue siendo simulated")]
+fn a_dry_run_is_still_simulated(e: &mut Engine) {
+    let cohort = e.cohort();
+    cohort.observe(0, &json!({}));
+    let page = cohort.page(0);
+    let result = cohort.act(0, &Cohort::click(&page, "budget-dry", false));
+    assert_eq!(result["status"], "simulated", "{result}");
+    assert_eq!(cohort.events(), 1);
+}
+
+#[when("el reloj llega al fin del plazo de la concesión")]
+fn the_clock_reaches_the_end_of_the_term(e: &mut Engine) {
+    let cohort = e.cohort();
+    cohort
+        .clock
+        .as_ref()
+        .expect("the world's clock")
+        .advance(Duration::from_millis(1_000));
+}
+
+#[then("su clic real se rechaza con POLICY_DENIED nombrando el plazo sin entregar ningún evento")]
+fn its_live_click_is_refused_naming_the_term(e: &mut Engine) {
+    let cohort = e.cohort();
+    let page = cohort.page(0);
+    let result = cohort.act(0, &Cohort::click(&page, "term-live", true));
+    assert_refused_naming(&result, "term");
+    assert_eq!(cohort.events(), 0);
+}
+
+#[when("el operador sube el presupuesto del tique en el archivo a diez entregas")]
+fn the_operator_raises_the_budget(e: &mut Engine) {
+    e.cohort()
+        .grants()
+        .grant_the_ticket_with("delivery_budget = 10\n");
+}
+
+// ---- BDD-78, BDD-79, BDD-80: the action kinds a grant allows (ADR-0040, proposed) ----
+
+/// The broker's refusal of an action whose kind the grant does not allow (copied from the broker,
+/// so that a change of the text fails here).
+const KIND_NOT_GRANTED: &str = "the action is refused: its kind is not one this client's grant \
+                                allows; nothing was simulated or delivered";
+
+impl Cohort {
+    /// A `type` into the input of `page`.
+    fn type_into(page: &Value, request_id: &str, live: bool) -> Value {
+        let input = page["elements"]
+            .as_array()
+            .expect("a page")
+            .iter()
+            .find(|e| e["role"] == "input")
+            .expect("an input");
+        let mut arguments = Self::click(page, request_id, live);
+        arguments["target_id"] = input["target_id"].clone();
+        arguments["expected_revision"] = input["revision"].clone();
+        arguments["action"] = json!("type");
+        arguments["text"] = json!("hola");
+        arguments
+    }
+}
+
+/// Check the rejection code and status, the delivery flag, and the broker's kinds text.
+fn assert_refused_by_kind(result: &Value) {
+    assert_eq!(result["error"]["code"], "POLICY_DENIED", "{result}");
+    assert_eq!(result["status"], "rejected", "{result}");
+    assert_eq!(result["input_delivered"], false, "{result}");
+    assert_eq!(result["error"]["message"], KIND_NOT_GRANTED, "{result}");
+}
+
+#[given(
+    "un motor con el intermediario y un archivo de concesiones que da al tique permiso para entregar acciones y leer valores, y limita sus tipos de acción a clics"
+)]
+fn an_engine_with_a_grant_of_clicks_only(e: &mut Engine) {
+    e.cohort = Some(Cohort::with_grants_file_with(
+        "action_kinds = [\"click\"]
+",
+    ));
+}
+
+#[given(
+    "un motor con el intermediario y un archivo de concesiones que da al tique permiso para entregar acciones y leer valores, y limita sus tipos de acción a clics y desplazamientos"
+)]
+fn an_engine_with_a_grant_of_clicks_and_scrolls(e: &mut Engine) {
+    e.cohort = Some(Cohort::with_grants_file_with(
+        "action_kinds = [\"click\", \"scroll\"]
+",
+    ));
+}
+
+/// Agent 0 sends a `type` on its last page; the broker refuses it by kind and the desktop gets
+/// no event.
+fn its_type_is_refused_by_kind(cohort: &mut Cohort, request_id: &str, live: bool) {
+    let before = cohort.events();
+    let page = cohort.page(0);
+    let result = cohort.act(0, &Cohort::type_into(&page, request_id, live));
+    assert_refused_by_kind(&result);
+    assert_eq!(cohort.events(), before, "the desktop gets no event");
+}
+
+#[when("intenta escribir en el campo una vez en vivo y otra en simulación")]
+fn it_tries_to_type_live_and_simulated(e: &mut Engine) {
+    let cohort = e.cohort();
+    let page = cohort.page(0);
+    for (request_id, live) in [("kinds-live-type", true), ("kinds-dry-type", false)] {
+        let result = cohort.act(0, &Cohort::type_into(&page, request_id, live));
+        cohort.typed.push(result);
+    }
+}
+
+#[then(
+    "sus dos escrituras se rechazan con POLICY_DENIED nombrando los tipos de acción de la concesión sin entregar ningún evento"
+)]
+fn both_types_are_refused_by_kind(e: &mut Engine) {
+    let cohort = e.cohort();
+    assert_eq!(cohort.typed.len(), 2, "two type results were recorded");
+    for result in &cohort.typed {
+        assert_refused_by_kind(result);
+    }
+    assert_eq!(cohort.events(), 0, "the desktop gets no event");
+}
+
+#[then(
+    "su escritura simulada se rechaza con POLICY_DENIED nombrando los tipos de acción de la concesión sin entregar ningún evento"
+)]
+fn its_simulated_type_is_refused_by_kind(e: &mut Engine) {
+    its_type_is_refused_by_kind(e.cohort(), "kinds-dry-type", false);
+}
+
+#[when("el operador amplía en el archivo los tipos de acción del tique a los tres")]
+fn the_operator_widens_the_kinds(e: &mut Engine) {
+    e.cohort().grants().grant_the_ticket_with(
+        "action_kinds = [\"click\", \"type\", \"scroll\"]
+",
+    );
+    let listed = e.cohort().grants().listed_kinds();
+    assert!(
+        listed == Some(BTreeSet::from(ActionKindName::ALL)),
+        "the rewritten grants file lists all three kinds for the scenario ticket"
+    );
+}
+
+#[given("un agente conectado con ese tique que ha entregado un clic real")]
+fn an_agent_with_the_ticket_that_delivered_a_click(e: &mut Engine) {
+    let cohort = e.cohort();
+    cohort.admit(SCENARIO_TICKET).expect("the ticket admits it");
+    cohort.observe(0, &json!({}));
+    let page = cohort.page(0);
+    let first = Cohort::click(&page, "kinds-first", true);
+    let result = cohort.act(0, &first);
+    assert_eq!(result["status"], "input_delivered", "{result}");
+    assert_eq!(cohort.events(), 1);
+    cohort.recorded = Some((first, result));
+}
+
+#[when("el operador deja en el archivo sólo los desplazamientos para el tique")]
+fn the_operator_leaves_only_scrolls(e: &mut Engine) {
+    e.cohort().grants().grant_the_ticket_with(
+        "action_kinds = [\"scroll\"]
+",
+    );
+    let listed = e.cohort().grants().listed_kinds();
+    assert!(
+        listed == Some(BTreeSet::from([ActionKindName::Scroll])),
+        "the rewritten grants file lists only scroll for the scenario ticket"
+    );
+}
+
+#[then(
+    "un clic real nuevo se rechaza con POLICY_DENIED nombrando los tipos de acción de la concesión sin ningún evento nuevo"
+)]
+fn a_new_live_click_is_refused_by_kind(e: &mut Engine) {
+    let cohort = e.cohort();
+    cohort.observe(0, &json!({}));
+    let page = cohort.page(0);
+    let result = cohort.act(0, &Cohort::click(&page, "kinds-new", true));
+    assert_refused_by_kind(&result);
+    assert_eq!(cohort.events(), 1, "nothing after the kinds were narrowed");
 }
