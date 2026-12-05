@@ -97,7 +97,7 @@ la acción siguiente necesita una nueva observación.
 
 | Herramienta | Propósito |
 |---|---|
-| `observe_screen` | Una página de elementos con `target_id`, `revision`, rol, etiqueta y accionabilidad; consulta y paginación ligada al snapshot. |
+| `observe_screen` | Una página de elementos con `target_id`, `revision`, rol, etiqueta y accionabilidad; consulta y paginación ligada al snapshot. También acepta un `lease` opcional (`acquire` o `release`), que no hace nada en este servidor de un solo agente (ver [Estado del proyecto](#estado-del-proyecto)). |
 | `execute_action` | `click`, `type` o `scroll` sobre un elemento en una revisión esperada; dry run por defecto. |
 | `get_engine_metrics` | Modo, recuentos de observaciones y acciones, regiones pendientes y estado de carga de modelos. |
 
@@ -225,17 +225,18 @@ Para un cliente MCP, compile con `cargo build --locked`, ponga el binario en `PA
 
 ## Estado del proyecto
 
-A **19 de octubre de 2026**, evidencia comprobada contra el commit **`875495f`**.
+A **15 de noviembre de 2026**, evidencia comprobada contra el commit **`1951633`**.
 El [dossier](docs/thesis/README.md) es la especificación; la tabla describe el alcance actual.
 
 | Área | Estado actual |
 |---|---|
-| S0 · viabilidad | Detector candidato y OCR medidos; faltan validar un detector de producto e instalar en una máquina limpia. |
+| S0 · viabilidad | Detector candidato y OCR medidos; falta validar un detector de producto. Una instalación en una máquina limpia (VM, 20 de octubre de 2026) no pasó limpia: el digest del detector exportado no se reproduce allí, y la decisión del responsable está abierta. |
 | S1 · núcleo geométrico | Implementados el diff por tiles, plan de regiones, fusión espacial y snapshots transaccionales. |
 | S2 · identidad y contrato | Implementados el registro temporal, caché de íconos curados y las tres herramientas MCP. |
 | S3 · integración Windows | DXGI, SendInput, ONNX, OCR de Windows y UI Automation opcionales; evidencia supervisada en el perfil acordado. IT-01–04 siguen parciales. |
 | S4 · aceptación | Protocolo reducido: cinco flujos, cada uno 10/10 sin falsos éxitos. El corpus y la evaluación más amplios siguen diferidos. |
-| Definition of Done | **6/10 casillas marcadas: 1, 4, 5, 6, 8, 9.** La 2 y 3 tienen aceptaciones por alcance, no cumplimiento; a la 7 le faltan memoria viva de caché de íconos activa y variación entre corridas; la 10 conserva integración parcial e instalación limpia. |
+| Varios agentes (propuesto) | En el adaptador MCP existe un intermediario que permite a varios agentes compartir un motor con un arrendamiento de entrada y una concesión por cliente, detrás de las propuestas [ADR-0039](docs/adr/0039-several-agents-through-one-engine-with-an-input-lease.md) y [ADR-0040](docs/adr/0040-task-scoped-grants-narrower-than-the-local-policy.md), probado sobre flujos en memoria y por un tubo con nombre local. El ejecutable lo sirve por ese tubo ([ADR-0043](docs/adr/0043-local-named-pipe-transport-for-several-clients.md), propuesta) **sólo** en Windows, **sólo** en un binario compilado con `--features broker-pipe` y **sólo** con `[mcp] transport = "pipe"`; el anfitrión MCP de cada agente lanza entonces `ommatix attach`. No se ha validado con un segundo usuario local, un proceso elevado, un anfitrión MCP real ni la cadena MSVC. Por defecto, y como se documenta, sirve a un solo agente por stdio. |
+| Definition of Done | **6/10 casillas marcadas: 1, 4, 5, 6, 8, 9.** La 2 y 3 tienen aceptaciones por alcance, no cumplimiento; en la 7, con la caché de íconos activa en el soak preregistrado, R1 cumplió todos los criterios salvo el de manejadores, C2, y R2 y R3 no se han corrido; la 10 conserva integración parcial e instalación limpia. |
 
 Fuente: [capítulo 06 §6.7](docs/thesis/06_PLAN_INTEGRACION_DOD_Y_ROADMAP.md#67-definition-of-done-del-producto).
 Primera plataforma real: Windows 11 x64, un monitor, DPI 100 % y un tema para el MVP reducido.
