@@ -13,7 +13,8 @@ use ommatix_domain::fusion::{Control, Role, Word};
 use ommatix_domain::incremental::BgraFrame;
 
 use crate::PortError;
-use crate::contract::ValidatedAction;
+use crate::contract::{ActionKind, ValidatedAction};
+use crate::grant::Grant;
 
 /// Monotonic time and waiting. Injected so that stage timings and settle waits are
 /// reproducible under test (see [`ManualClock`](crate::ManualClock)).
@@ -234,6 +235,66 @@ pub struct DeliveryReceipt {
     pub inserted: u32,
 }
 
+/// The check that ended a paced delivery of the keys of a `type` between two characters.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum KeysStopCheck {
+    /// The operator's stop was engaged.
+    OperatorStop,
+    /// The foreground window is no longer the one the engine cleared.
+    ForegroundWindow,
+    /// The foreground application or keyboard focus left the target.
+    Focus,
+    /// A modifier key or a mouse button was held down.
+    HeldKey,
+    /// The configured pauses could not be applied.
+    Pacing,
+}
+
+impl KeysStopCheck {
+    /// The closed text that names the check to the agent: no window, application or key.
+    pub const fn describe(self) -> &'static str {
+        match self {
+            Self::OperatorStop => "the operator's stop was engaged",
+            Self::ForegroundWindow => "the foreground window changed",
+            Self::Focus => "keyboard focus or the foreground application changed",
+            Self::HeldKey => "a modifier key or a mouse button was held down",
+            Self::Pacing => "the pacing of the keys could not continue",
+        }
+    }
+}
+
+/// What an actuator reports, as the source of the [`PortError`] of its `deliver_keys` (or
+/// `deliver`), when a check ends a paced delivery of keys: which check, and how many characters
+/// of the agent's own text had been sent of how many. A count, never the text. The engine builds
+/// the agent's message from these facts and its own closed texts, and never copies the error's
+/// free-form message.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct KeysStopped {
+    pub check: KeysStopCheck,
+    pub sent_chars: usize,
+    pub of_chars: usize,
+}
+
+impl KeysStopped {
+    /// The closed sentence for the agent, without a lead-in.
+    pub fn told(&self) -> String {
+        format!(
+            "{}; {} of {} characters were sent, the rest were not; do not retry",
+            self.check.describe(),
+            self.sent_chars,
+            self.of_chars
+        )
+    }
+}
+
+impl std::fmt::Display for KeysStopped {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.told())
+    }
+}
+
+impl std::error::Error for KeysStopped {}
+
 /// A top-level window as the actuator can attest it (ADR-0020): the class its owner
 /// registered and its handle. Never its title or any text it shows.
 #[derive(Debug, Clone, PartialEq)]
@@ -304,6 +365,16 @@ pub trait OsActuator: Send {
     /// cannot attest it (the default): the scoped freshness check then compares the whole
     /// frame. Never reads a title or any text the window shows.
     fn window_opacity(&self, _window: &TopLevelWindow) -> Option<WindowOpacity> {
+        None
+    }
+
+    /// Why this actuator would refuse `kind` before sending anything, because of its own
+    /// configuration and not of what is on the screen; `None` (the default) refuses nothing.
+    /// The engine asks before it starts any delivery, for a simulated action too, and rejects
+    /// the action as `LIMIT_EXCEEDED` with this reason: nothing was sent and the snapshot is
+    /// not spent. The answer must be the same each time the same request is repeated (a paced
+    /// `type` that would hold the engine longer than the actuator allows).
+    fn delivery_refusal(&self, _kind: &ActionKind) -> Option<String> {
         None
     }
 
@@ -392,4 +463,28 @@ pub trait PolicyStore: Send + Sync {
     /// The engine has deleted its state and cache for the request that
     /// [`PolicyStore::purge_requested`] reported.
     fn purge_done(&self) {}
+}
+
+/// Reads the operator's grants, each listed under the SHA-256 of the one-use ticket that
+/// selects it (ADR-0040, decisions 3 and 5; proposed). The agent has no port to write a grant.
+///
+/// The broker of the MCP adapter asks it on every tool call of a client that attached with a
+/// ticket, so that a grant the operator changes or withdraws takes effect at that client's next
+/// call, as the stop does. An implementation therefore:
+///
+/// - reads the operator's side afresh on each call, keeping nothing between calls that could
+///   outlive a change;
+/// - fails closed: when it cannot read or parse what the operator wrote, it answers `None`
+///   for every ticket, so that no client holds a grant (ADR-0040, decision 7);
+/// - never writes: that a ticket was spent is kept by the broker, in memory, for the life of
+///   the engine process (ADR-0040, decision 4).
+///
+/// It is given the ticket's hash, never the ticket itself. A grant's delivery budget and term
+/// are read here like its other limits, but the broker keeps, per connected client, the meet of
+/// every value read so far ([`GrantLedger`](crate::GrantLedger)): the operator's lowering takes
+/// effect at the client's next call, and a raise does not reach a connected client.
+pub trait GrantStore: Send + Sync {
+    /// The grant listed for the ticket whose SHA-256 is `ticket_sha256`, or `None` when none
+    /// is, or when the grants cannot be read.
+    fn grant(&self, ticket_sha256: &[u8; 32]) -> Option<Grant>;
 }

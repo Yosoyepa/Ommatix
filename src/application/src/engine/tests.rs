@@ -19,7 +19,7 @@ use crate::contract::{
 };
 use crate::ports::{
     AccessibleElement, AccessiblePatterns, AccessibleRead, CapturedFrame, Clock, DeliveryReceipt,
-    LocalPolicy, TopLevelWindow, WindowOpacity,
+    KeysStopped, LocalPolicy, TopLevelWindow, WindowOpacity,
 };
 use crate::{ManualClock, PortError};
 
@@ -84,6 +84,11 @@ struct World {
     access_limit: Option<usize>,
     /// The accessibility provider reads keyboard focus (UI Automation on, ADR-0018).
     reads_focus: bool,
+    /// Why the actuator refuses every `type` before sending anything (`delivery_refusal`).
+    delivery_refusal: Option<String>,
+    /// A check ended a paced delivery of keys: the actuator fails with this as its error's
+    /// source, and a message that carries the agent's text, which the engine must not copy.
+    keys_stopped: Option<KeysStopped>,
     /// The element with keyboard focus once `focus_script` is used up.
     focused: Option<AccessibleElement>,
     /// Answers to the next keyboard-focus reads: focus that arrives after the click.
@@ -153,6 +158,8 @@ impl Default for World {
             fail_access: false,
             access_limit: None,
             reads_focus: false,
+            delivery_refusal: None,
+            keys_stopped: None,
             focused: None,
             focus_script: VecDeque::new(),
             fail_focus: false,
@@ -434,9 +441,19 @@ impl OsActuator for Actuator {
         }
     }
 
+    /// Like the real actuator's pacing: only a `type` is refused.
+    fn delivery_refusal(&self, kind: &ActionKind) -> Option<String> {
+        matches!(kind, ActionKind::Type { .. })
+            .then(|| lock(&self.0).delivery_refusal.clone())
+            .flatten()
+    }
+
     fn deliver(&mut self, action: &ValidatedAction) -> Result<DeliveryReceipt, PortError> {
         let mut w = lock(&self.0);
         w.note("deliver");
+        if let Some(stop) = w.keys_stopped {
+            return Err(stopped_with_the_text(stop, action));
+        }
         w.delivered.push(action.clone());
         w.repaint_after_input();
         w.receipt
@@ -467,11 +484,25 @@ impl OsActuator for Actuator {
         if w.fail_keys {
             return Err(PortError::new("test-actuator", "injection failed"));
         }
+        if let Some(stop) = w.keys_stopped {
+            return Err(stopped_with_the_text(stop, action));
+        }
         w.keys.push(action.clone());
         w.repaint_after_input();
         w.receipt
             .map_err(|()| PortError::new("test-actuator", "injection failed"))
     }
+}
+
+/// The error of an actuator whose paced delivery a check ended. Its free-form message holds
+/// the text of the action, as a careless adapter's could: the engine tells the agent from the
+/// typed source and must not copy this.
+fn stopped_with_the_text(stop: KeysStopped, action: &ValidatedAction) -> PortError {
+    let text = match action.kind() {
+        ActionKind::Type { text } => text.clone(),
+        _ => String::new(),
+    };
+    PortError::new("test-actuator", format!("stopped while typing {text}")).with_source(stop)
 }
 
 /// The operator's policy; the queue answers the next reads before the base policy takes
@@ -1557,6 +1588,65 @@ fn an_unverified_effect_still_reports_the_delivered_input() {
     assert_eq!(replay, result);
     assert_eq!(r.world().delivered.len(), 1);
     assert_eq!(r.engine.engine_metrics().delivered_actions, 1);
+}
+
+/// Two agents share one engine and act in a generated order, each on the last page it
+/// received. Whatever the order, a snapshot authorises at most one delivery: a click that
+/// cites a snapshot on which input was already delivered, or one that a later observation
+/// replaced, is refused with `STALE_SNAPSHOT` and sends nothing. The engine has no notion of
+/// an agent, so this is a property of its single snapshot counter, and the one a design for
+/// several agents would rest on.
+#[test]
+fn two_agents_on_one_engine_never_deliver_twice_on_one_snapshot() {
+    let mut r = rig(form());
+    r.world().live = true;
+    r.set_policy(live_policy());
+    let mut state = 0x2026_1122_u64;
+    let mut draw = move |n: u64| {
+        state = state
+            .wrapping_mul(6_364_136_223_846_793_005)
+            .wrapping_add(1_442_695_040_888_963_407);
+        (state >> 33) % n
+    };
+    let mut pages: [Option<ObservePage>; 2] = [None, None];
+    let mut used = std::collections::BTreeSet::new();
+    let (mut delivered, mut refused) = (0_usize, 0_usize);
+    for step in 0..600 {
+        let agent = usize::from(draw(2) == 1);
+        if pages[agent].is_none() || draw(3) == 0 {
+            pages[agent] = Some(r.observe());
+            continue;
+        }
+        let page = pages[agent].as_ref().unwrap();
+        let request_id = format!("a{agent}-{step}");
+        let result = r
+            .engine
+            .execute_action(&live_click(page, &request_id, ExpectedEffect::None));
+        if result.input_delivered() {
+            delivered += 1;
+            assert!(
+                used.insert(page.snapshot_id.clone()),
+                "step {step}: a second delivery on {}",
+                page.snapshot_id
+            );
+        } else {
+            refused += 1;
+            assert_eq!(
+                (result.status, error_code(&result)),
+                (ActionStatus::Rejected, Some(ErrorCode::StaleSnapshot)),
+                "step {step}"
+            );
+        }
+        assert_eq!(
+            r.world().delivered.len(),
+            delivered,
+            "step {step}: the input events are not the deliveries"
+        );
+    }
+    assert!(
+        delivered > 60 && refused > 60,
+        "the order must exercise both outcomes: {delivered} delivered, {refused} refused"
+    );
 }
 
 /// A live click on the Save button of `page`, expecting `effect`.
@@ -2757,10 +2847,12 @@ mod icons {
 
 mod accessibility;
 mod candidates;
+mod clients;
 mod concurrency;
 mod freshness;
 mod identity;
 mod occluders;
+mod pacing;
 mod purge;
 mod security;
 mod snapshot_age;

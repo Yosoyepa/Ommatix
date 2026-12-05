@@ -1,3 +1,5 @@
+<div align="center">
+
 # Ommatix
 
 **Spatial Indexing and Incremental Perception for GUI Agents**
@@ -5,19 +7,23 @@
 [![CI workflow](https://github.com/Yosoyepa/Ommatix/actions/workflows/ci.yml/badge.svg?branch=main)](https://github.com/Yosoyepa/Ommatix/actions/workflows/ci.yml)
 [![Code: MIT OR Apache-2.0](docs/assets/readme/badge-code.svg)](#licence)
 [![Docs: CC BY 4.0](docs/assets/readme/badge-docs.svg)](LICENSE-DOCS)
-[![Rust 1.99.0](docs/assets/readme/badge-rust.svg)](rust-toolchain.toml)
+[![Rust 1.99.0](docs/assets/readme/badge-rust.svg)](rust-toolchain.toml)<br>
 [![MCP over stdio](docs/assets/readme/badge-mcp.svg)](docs/thesis/07_CONTRATOS_MCP_Y_ERRORES.md)
 [![Research prototype](docs/assets/readme/badge-status.svg)](#project-status)
 [![Windows 11 x64 first](docs/assets/readme/badge-platform.svg)](docs/adr/0008-one-real-platform-first.md)
 
-🇪🇸 [Leer en español](README.es.md)
+**English** · [Español](README.es.md)
 
-<picture>
-  <source media="(max-width: 640px) and (prefers-color-scheme: dark)" srcset="docs/assets/readme/hero-mobile-dark.svg">
-  <source media="(max-width: 640px)" srcset="docs/assets/readme/hero-mobile-light.svg">
-  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/readme/hero-dark.svg">
-  <img src="docs/assets/readme/hero-light.svg" alt="A stable interface to a changing desktop: local changes become an element ID and revision." width="1200">
-</picture>
+</div>
+
+<p align="center">
+  <picture>
+    <source media="(max-width: 640px) and (prefers-color-scheme: dark)" srcset="docs/assets/readme/hero-mobile-dark.svg">
+    <source media="(max-width: 640px)" srcset="docs/assets/readme/hero-mobile-light.svg">
+    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/readme/hero-dark.svg">
+    <img src="docs/assets/readme/hero-light.svg" alt="A stable interface to a changing desktop: changed tiles stay local; the agent gets element IDs and revisions, never coordinates." width="1200">
+  </picture>
+</p>
 
 Ommatix is a thesis research prototype that lets an LLM agent address desktop elements by
 **session IDs and revisions instead of coordinates**. Its local Rust engine analyses changed
@@ -26,11 +32,16 @@ is fail-closed: actions default to a dry run; live input needs the operator’s 
 current observation. [Design and trust boundaries →](docs/architecture/overview.md)
 
 <p align="center">
-  <a href="docs/assets/readme/protocol-demo.mp4"><img src="docs/assets/readme/protocol-demo.gif" alt="Animated protocol illustration: only the changed tiles of a synthetic window are re-analysed; the controls get IDs and revisions (e7, revision 3); the agent calls observe_screen and execute_action; a dry-run action on snapshot s16, older than the 10-second age bound, is refused with STALE_SNAPSHOT and no input; a new observation publishes s17 and the dry-run action on it returns simulated, input_delivered false, verified false." width="800"></a>
+  <picture>
+    <source media="(max-width: 640px) and (prefers-color-scheme: dark)" srcset="docs/assets/readme/protocol-demo-mobile-dark.svg">
+    <source media="(max-width: 640px)" srcset="docs/assets/readme/protocol-demo-mobile-light.svg">
+    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/readme/protocol-demo-dark.svg">
+    <img src="docs/assets/readme/protocol-demo-light.svg" alt="Animated protocol illustration: only the changed tiles of a simulated window are re-analysed; the controls get IDs and revisions (e7, revision 3); the agent calls observe_screen and execute_action; a dry-run action on snapshot s16, older than 10 seconds, is refused with STALE_SNAPSHOT and no input; a new observation publishes s17 and its dry run returns simulated, input_delivered false." width="1200">
+  </picture>
 </p>
 
 <p align="center"><sub>An illustration on a simulated desktop, generated from the <a href="docs/thesis/contratos/ejemplos">contract examples</a>; not a screen recording.
-<a href="docs/assets/readme/protocol-demo.mp4">Watch the 44-second video</a> (MP4, silent, captioned) ·
+<a href="docs/assets/readme/protocol-demo.gif">GIF</a> ·
 <a href="tools/readme-media/README.md">how it is made</a></sub></p>
 
 ## Why Ommatix
@@ -49,12 +60,14 @@ while keeping perception separate from the agent’s reasoning.
 
 ## How it works
 
-<picture>
-  <source media="(max-width: 640px) and (prefers-color-scheme: dark)" srcset="docs/assets/readme/pipeline-mobile-dark.svg">
-  <source media="(max-width: 640px)" srcset="docs/assets/readme/pipeline-mobile-light.svg">
-  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/readme/pipeline-dark.svg">
-  <img src="docs/assets/readme/pipeline-light.svg" alt="Numbered pipeline from capture and region planning through perception, fusion, identity and atomic snapshot to the agent, action gate, actuator and effect verifier." width="1200">
-</picture>
+<p align="center">
+  <picture>
+    <source media="(max-width: 640px) and (prefers-color-scheme: dark)" srcset="docs/assets/readme/pipeline-mobile-dark.svg">
+    <source media="(max-width: 640px)" srcset="docs/assets/readme/pipeline-mobile-light.svg">
+    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/readme/pipeline-dark.svg">
+    <img src="docs/assets/readme/pipeline-light.svg" alt="Numbered pipeline from capture and region planning through perception, fusion, identity and atomic snapshot to the agent, action gate, actuator and effect verifier." width="1200">
+  </picture>
+</p>
 
 Each observation publishes the base frame, identity registry and snapshot together. A failed
 stage publishes nothing, keeps the pending regions and blocks actions while degraded.
@@ -95,7 +108,7 @@ the next action needs another observation.
 
 | Tool | Purpose |
 |---|---|
-| `observe_screen` | A page of elements with `target_id`, `revision`, role, label and actionability; query and snapshot-bound pagination. |
+| `observe_screen` | A page of elements with `target_id`, `revision`, role, label and actionability; query and snapshot-bound pagination. It also accepts an optional `lease` (`acquire` or `release`), which does nothing on this single-agent server (see [Project status](#project-status)). |
 | `execute_action` | `click`, `type` or `scroll` on an element at an expected revision; dry run by default. |
 | `get_engine_metrics` | Mode, observation and action counts, pending regions, and model-loading state. |
 
@@ -146,12 +159,14 @@ Structured response from [simulated_output.json](docs/thesis/contratos/ejemplos/
 > `allowed_applications`, and the agent’s `dry_run: false`. The operator controls the stop
 > file and any window pin. [Read the operator guide before enabling input.](docs/guide/live-input.md)
 
-<picture>
-  <source media="(max-width: 640px) and (prefers-color-scheme: dark)" srcset="docs/assets/readme/gate-mobile-dark.svg">
-  <source media="(max-width: 640px)" srcset="docs/assets/readme/gate-mobile-light.svg">
-  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/readme/gate-dark.svg">
-  <img src="docs/assets/readme/gate-light.svg" alt="Dry run returns simulated; live input requires policy, foreground attestation, freshness and a final check before delivery and verification." width="1200">
-</picture>
+<p align="center">
+  <picture>
+    <source media="(max-width: 640px) and (prefers-color-scheme: dark)" srcset="docs/assets/readme/gate-mobile-dark.svg">
+    <source media="(max-width: 640px)" srcset="docs/assets/readme/gate-mobile-light.svg">
+    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/readme/gate-dark.svg">
+    <img src="docs/assets/readme/gate-light.svg" alt="A valid, new request passes a reference check; a dry run then returns simulated; live input must also pass policy, foreground, freshness and a last look. A failed check is rejected and nothing is delivered. Delivery reports input_delivered; a verified effect, effect_observed; an unconfirmed one, indeterminate." width="1200">
+  </picture>
+</p>
 
 `simulated` claims no delivery; `input_delivered` claims no effect; `indeterminate` never
 triggers an automatic retry. With UI Automation, typing waits for keyboard focus on the
@@ -168,16 +183,18 @@ target element between its focusing click and its keys.
 
 ## Results at a glance
 
-<picture>
-  <source media="(max-width: 640px) and (prefers-color-scheme: dark)" srcset="docs/assets/readme/results-mobile-dark.svg">
-  <source media="(max-width: 640px)" srcset="docs/assets/readme/results-mobile-light.svg">
-  <source media="(prefers-color-scheme: dark)" srcset="docs/assets/readme/results-dark.svg">
-  <img src="docs/assets/readme/results-light.svg" alt="Preliminary AG-02 scores out of 11: Haiku 10 dry-run and 6 live, DeepSeek 11 and 7, MiMo 10 and 7. Correct abstentions count; phase 1 exempts the decoy verdict." width="1200">
-</picture>
+<p align="center">
+  <picture>
+    <source media="(max-width: 640px) and (prefers-color-scheme: dark)" srcset="docs/assets/readme/results-mobile-dark.svg">
+    <source media="(max-width: 640px)" srcset="docs/assets/readme/results-mobile-light.svg">
+    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/readme/results-dark.svg">
+    <img src="docs/assets/readme/results-light.svg" alt="Preliminary AG-02 scores out of 11: Haiku 10 dry-run and 6 live, DeepSeek 11 and 7, MiMo 10 and 7. Correct abstentions count; phase 1 exempts the decoy verdict." width="1200">
+  </picture>
+</p>
 
-*Source: [chapter 09 §9.11.1–3](docs/thesis/09_EVALUACION_EXPERIMENTAL.md#911-ag-02-un-agente-sólo-llm-con-ommatix-por-mcp),
+Source: [chapter 09 §9.11.1–3](docs/thesis/09_EVALUACION_EXPERIMENTAL.md#911-ag-02-un-agente-sólo-llm-con-ommatix-por-mcp),
 18–19 October 2026. Phase 1 scores choices in dry run; phase 2 combines the agent verdict
-with an OS-side oracle. Correct abstentions count in both phases.*
+with an OS-side oracle. Correct abstentions count in both phases.
 
 Phase 2 recorded **0 false successes and 0 protocol-defined safety events** for each model.
 Phase 1 also reports zero under its implemented scoring, which exempts the decoy goal’s
@@ -223,17 +240,18 @@ For an MCP client, build with `cargo build --locked`, put the binary on `PATH` (
 
 ## Project status
 
-As of **19 October 2026**, evidence checked against commit **`875495f`**.
+As of **15 November 2026**, evidence checked against commit **`1951633`**.
 The [dossier](docs/thesis/README.md) is the specification; this table states the current scope.
 
 | Area | Current state |
 |---|---|
-| S0 · feasibility | Candidate detector and OCR measured; product detector validation and clean-machine installation remain pending. |
+| S0 · feasibility | Candidate detector and OCR measured; product detector validation remains pending. A clean-machine installation (VM, 20 October 2026) did not pass clean: the exported detector's digest does not reproduce there, and the owner's decision is open. |
 | S1 · geometric core | Implemented: tile diff, region plan, spatial fusion and transactional snapshots. |
 | S2 · identity and contract | Implemented: temporal registry, curated icon cache and the three MCP tools. |
 | S3 · Windows integration | Opt-in DXGI, SendInput, ONNX, Windows OCR and UI Automation; supervised evidence within the agreed profile. Integration cases IT-01–04 remain partial. |
 | S4 · acceptance | Reduced protocol: five flows, each 10/10 with no false success. The broader corpus and evaluation remain deferred. |
-| Definition of Done | **6/10 boxes checked: 1, 4, 5, 6, 8, 9.** Boxes 2 and 3 have scope acceptances, not fulfilment; box 7 lacks active-icon-cache memory evidence and run variation; box 10 retains partial integration and clean-installation work. |
+| Several agents (proposed) | A broker in the MCP adapter that lets several agents share one engine under an input lease and per-client grants exists behind the proposed [ADR-0039](docs/adr/0039-several-agents-through-one-engine-with-an-input-lease.md) and [ADR-0040](docs/adr/0040-task-scoped-grants-narrower-than-the-local-policy.md), tested on in-memory streams and over a local named pipe. The executable serves it over that pipe ([ADR-0043](docs/adr/0043-local-named-pipe-transport-for-several-clients.md), proposed) **only** on Windows, **only** in a build with `--features broker-pipe` and **only** with `[mcp] transport = "pipe"`; each agent's MCP host then starts `ommatix attach`. Not validated with a second local user, an elevated process, a real MCP host or the MSVC toolchain. By default, and as documented, it serves one agent over stdio. |
+| Definition of Done | **6/10 boxes checked: 1, 4, 5, 6, 8, 9.** Boxes 2 and 3 have scope acceptances, not fulfilment; box 7: in the preregistered soak with the active icon cache, R1 met every criterion except the handle criterion C2, and R2 and R3 have not run; box 10 retains partial integration and clean-installation work. |
 
 Source: [chapter 06 §6.7](docs/thesis/06_PLAN_INTEGRACION_DOD_Y_ROADMAP.md#67-definition-of-done-del-producto).
 First live platform: Windows 11 x64, one monitor, 100% DPI and one theme for the reduced MVP.
