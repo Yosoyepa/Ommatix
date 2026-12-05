@@ -10,7 +10,8 @@
 //! - [`view`]: the agent's view of the published snapshot (query filter, value redaction,
 //!   pagination with a cursor bound to the snapshot).
 //! - [`act`]: the action gate of SDD §2.9 and the honest delivery report.
-//! - [`journal`]: `request_id` deduplication without storing typed text.
+//! - [`journal`]: `request_id` deduplication without storing typed text, per client when an
+//!   action is executed on behalf of one (ADR-0039).
 
 mod accessibility;
 mod act;
@@ -24,18 +25,20 @@ mod view;
 #[cfg(test)]
 mod tests;
 
+use std::collections::BTreeMap;
 use std::sync::Arc;
 use std::time::Duration;
 
 use ommatix_domain::fusion::FusionParams;
 use ommatix_domain::identity::{AssociationPolicy, Changes, Registry};
-use ommatix_domain::incremental::{PlanParams, connected_components};
+use ommatix_domain::incremental::{PlanParams, PlanTrace, connected_components};
 use ommatix_domain::snapshot::SnapshotStore;
 
 use crate::contract::{
     ActionRequest, ActionResult, ActionTimings, EngineMetrics, EngineMode, ObservationPlan,
     ObservePage, ObserveRequest, StageTimings, TimingsSource, ToolError,
 };
+use crate::lease::ClientId;
 use crate::ports::{
     AccessibilityProvider, Clock, FrameCapturer, OsActuator, PolicyStore, TextRecognizer,
     VisionDetector,
@@ -46,7 +49,7 @@ pub use freshness::{
     OccluderProbeCounts,
 };
 pub use icons::{IconResolverConfig, grey_grid};
-pub use journal::JOURNAL_CAPACITY;
+pub use journal::{JOURNAL_CAPACITY, JOURNAL_CAPACITY_PER_CLIENT, JOURNAL_CLIENTS};
 
 use journal::Journal;
 use observe::{Measured, Published};
@@ -85,6 +88,18 @@ impl Default for VerifyParams {
 /// is inclusive: an age of exactly `max` is still within it (ADR-0025).
 fn aged_out(now: Duration, since: Duration, max: Duration) -> bool {
     now.saturating_sub(since) > max
+}
+
+/// Whether evidence read at `read_at` is out of its window `horizon` after `now`: the age it
+/// will have when an observation that starts at `now` and lasts `horizon` publishes it
+/// (ADR-0025, point 2). A horizon of zero is [`aged_out`] at `now`; a horizon of `max` or more
+/// expires every read, which is the full read of that evidence; a horizon that does not fit
+/// the clock's range is at the limit, so it expires every read too.
+fn expires_within(now: Duration, read_at: Duration, horizon: Duration, max: Duration) -> bool {
+    horizon >= max
+        || now
+            .checked_add(horizon)
+            .is_none_or(|at| aged_out(at, read_at, max))
 }
 
 /// Engine parameters; the defaults are the thesis's initial values
@@ -164,6 +179,9 @@ pub struct Engine {
     ports: Ports,
     store: SnapshotStore<Published>,
     journal: Journal,
+    /// The journals of the actions executed on behalf of a client (ADR-0039, decision 11),
+    /// each bounded by [`JOURNAL_CAPACITY_PER_CLIENT`]. Empty while no client is named.
+    client_journals: BTreeMap<ClientId, Journal>,
     counters: Counters,
     /// Input was handed to the actuator since the last commit (whatever its outcome): the
     /// published snapshot may no longer show the screen and cannot be acted on again.
@@ -177,6 +195,9 @@ pub struct Engine {
     /// What the last committed observation measured and planned. It belongs to the published
     /// snapshot: `None` exactly when nothing has been published.
     measured: Option<Measured>,
+    /// Whether each observation also keeps the numbers behind its plan ([`PlanTrace`]). Off
+    /// unless the composition root asks; no request of a client can turn it on.
+    trace_plan: bool,
 }
 
 impl Engine {
@@ -186,18 +207,21 @@ impl Engine {
             ports,
             store: SnapshotStore::new(),
             journal: Journal::new(JOURNAL_CAPACITY),
+            client_journals: BTreeMap::new(),
             counters: Counters::default(),
             snapshot_spent: false,
             action_timings: None,
             purged_identity: None,
             measured: None,
+            trace_plan: false,
         }
     }
 
     /// Deletes the engine's state and cache (chapter 08 §8.4): the published snapshot with its
     /// tracks, evidence, icon labels and timings, the committed base frame (overwritten when
-    /// nothing else holds it), the pending regions and the request journal. Nothing is
-    /// published until the next observation, and actions are refused until then.
+    /// nothing else holds it), the pending regions and the request journal, every client's
+    /// included. Nothing is published until the next observation, and actions are refused
+    /// until then.
     ///
     /// Kept: the configuration and the operator's files, which are not the engine's state, and
     /// the identity counters (session, geometry epoch, snapshot and target counters), so that
@@ -208,6 +232,7 @@ impl Engine {
             self.purged_identity = Some(published.registry.purged());
         }
         self.journal = Journal::new(JOURNAL_CAPACITY);
+        self.client_journals.clear();
         self.action_timings = None;
         self.measured = None;
     }
@@ -252,7 +277,56 @@ impl Engine {
 
     /// Validates and (dry-run by default) performs one action on a target by ID.
     pub fn execute_action(&mut self, request: &ActionRequest) -> ActionResult {
-        self.act(request)
+        self.act(None, request)
+    }
+
+    /// [`Engine::execute_action`] on behalf of `client` (ADR-0039, decision 11): the same gate
+    /// and the same report, journaled under the pair of `client` and the `request_id`. Another
+    /// client, or [`Engine::execute_action`], may use the same `request_id` without replaying
+    /// this result; a retry by `client` replays it and delivers nothing new. The results of
+    /// `client` that reported no input are bounded by [`JOURNAL_CAPACITY_PER_CLIENT`], and only
+    /// `client`'s own are ever forgotten to keep that bound.
+    ///
+    /// It checks no lease and no grant: the caller decides who may call it, and applies the
+    /// client's grant through the policy store
+    /// ([`GrantedPolicy`](crate::grant::GrantedPolicy), ADR-0040).
+    pub fn execute_action_for(
+        &mut self,
+        client: ClientId,
+        request: &ActionRequest,
+    ) -> ActionResult {
+        self.act(Some(client), request)
+    }
+
+    /// Forgets every journal entry of `client` (ADR-0039, decision 10): a client that left
+    /// cannot retry, and a new connection is a new client. The entries of other clients and of
+    /// [`Engine::execute_action`], the published snapshot and the registry are untouched.
+    pub fn forget_client(&mut self, client: ClientId) {
+        self.client_journals.remove(&client);
+    }
+
+    /// Whether the journal of `client` holds `request_id`, whatever the arguments it was
+    /// recorded with (ADR-0039, decision 11). An action of `client` with that identifier is
+    /// answered from the journal, as a replay of the stored result or as `REQUEST_CONFLICT`,
+    /// and never reaches the gate or the actuator, so the broker passes a client's own retry to
+    /// the engine even when that client does not hold the input lease. It looks at no other
+    /// client's journal and at none of the actions executed on behalf of no client, and changes
+    /// nothing.
+    pub fn knows_request(&self, client: ClientId, request_id: &str) -> bool {
+        self.client_journals
+            .get(&client)
+            .is_some_and(|journal| journal.contains(request_id))
+    }
+
+    /// Marks the published snapshot as spent, as a delivery does (ADR-0039, decision 7): until
+    /// the next observation, the gate refuses every action that cites it with
+    /// `STALE_SNAPSHOT`, dry runs included. Called when the lease passes to another client
+    /// ([`LeaseChange::spend_snapshot`](crate::lease::LeaseChange::spend_snapshot)), so that the
+    /// new holder observes before it acts. With nothing published it does nothing.
+    pub fn spend_snapshot(&mut self) {
+        if self.store.published().is_some() {
+            self.snapshot_spent = true;
+        }
     }
 
     pub fn engine_metrics(&self) -> EngineMetrics {
@@ -284,6 +358,21 @@ impl Engine {
     /// What the last committed observation planned, for MCP `_meta` and the research record.
     pub fn last_plan(&self) -> Option<ObservationPlan> {
         self.measured.as_ref().map(|m| m.plan.clone())
+    }
+
+    /// Asks each following observation to keep the numbers behind its plan, for
+    /// [`Engine::last_plan_trace`]. For the operator's own diagnostics (`demo --plan-trace`):
+    /// the plan, the snapshot and every response are the same with it on or off, and only the
+    /// composition root can call this.
+    pub fn set_plan_trace(&mut self, on: bool) {
+        self.trace_plan = on;
+    }
+
+    /// What the planner saw in the last committed observation: counts and areas, never a
+    /// pixel, a label or a coordinate. `None` before the first observation, after a purge, and
+    /// when that observation ran with the trace off. Not part of the MCP contract.
+    pub fn last_plan_trace(&self) -> Option<&PlanTrace> {
+        self.measured.as_ref().and_then(|m| m.plan_trace.as_ref())
     }
 
     /// Whether the accessibility evidence of the published snapshot is complete: `false`

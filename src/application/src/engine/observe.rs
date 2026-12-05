@@ -37,11 +37,13 @@ use ommatix_domain::fusion::{
     TextKind, Word, fuse, reconcile_accessibility,
 };
 use ommatix_domain::identity::{Changes, Observation, Registry, TargetId};
-use ommatix_domain::incremental::{BgraFrame, Evidence, RegionPlan, Work, plan_regions};
+use ommatix_domain::incremental::{
+    BgraFrame, Evidence, PlanTrace, RegionPlan, Work, plan_regions, plan_regions_traced,
+};
 
 use super::accessibility::accessible_control;
 use super::icons::{self, IconLabel, Scope};
-use super::{Engine, Ports, aged_out};
+use super::{Engine, Ports, expires_within};
 use crate::PortError;
 use crate::contract::{ErrorCode, LabelSource, ObservationPlan, StageTimings, ToolError, WorkKind};
 use crate::ports::{AccessibilityProvider, Clock, InputShape, TextRecognizer, VisionDetector};
@@ -249,6 +251,9 @@ impl Published {
 pub(super) struct Measured {
     pub timings: StageTimings,
     pub plan: ObservationPlan,
+    /// What the planner saw (counts and areas), only when the operator asked for it
+    /// ([`Engine::set_plan_trace`]); never part of the MCP contract.
+    pub plan_trace: Option<PlanTrace>,
 }
 
 /// An observation before identity: what the registry sees, plus the view's extras.
@@ -599,8 +604,8 @@ impl Engine {
                 "the monitor's scaling is outside the supported profile (100, 125 or 150 %)",
             ));
         }
-        let plan = match self.plan(&frame) {
-            Ok(plan) => plan,
+        let (plan, plan_trace) = match self.plan(&frame) {
+            Ok(planned) => planned,
             Err(error) => {
                 self.store.record_failure(&BTreeSet::new());
                 return Err(error);
@@ -706,6 +711,7 @@ impl Engine {
                 response_build: None,
             },
             plan: observed_plan,
+            plan_trace,
         });
         Ok(())
     }
@@ -723,10 +729,18 @@ impl Engine {
     }
 
     /// The regions the accessibility provider reads: the plan, the gaps where an earlier read
-    /// was cut short, and the regions whose evidence has expired by `now` (ADR-0025), whether
-    /// or not pixels changed there. A publication never renews an old read, so this is how a
-    /// new observation does. The detector and the recogniser see the plan only. A full
-    /// refresh reads everything anyway.
+    /// was cut short, and the regions whose evidence will have expired when this observation
+    /// publishes (ADR-0025), whether or not pixels changed there. A publication never renews
+    /// an old read, so this is how a new observation does. The detector and the recogniser
+    /// see the plan only. A full refresh reads everything anyway.
+    ///
+    /// Evidence is judged at the horizon `now + h`, not at `now`, where `h` is how long the
+    /// last committed observation took (`StageTimings::total`, on the injected clock): the
+    /// first one of a session, and the first after a purge, have no estimate and `h` is zero.
+    /// With a slow detector an observation lasts seconds, and evidence that is young when it
+    /// starts would be older than the bound when it ends. The bound itself and the gate's
+    /// comparison do not change; `h` only moves the instant at which reuse is judged, so the
+    /// set re-read is never smaller than at `now`.
     fn accessibility_regions(
         &self,
         work: &Work,
@@ -738,6 +752,10 @@ impl Engine {
             return planned.to_vec();
         }
         let max = self.config.max_snapshot_age;
+        let horizon = self
+            .measured
+            .as_ref()
+            .map_or(Duration::ZERO, |m| m.timings.total);
         let (gaps, expired) = self.store.published().map_or_else(
             || (Vec::new(), Vec::new()),
             |p| {
@@ -750,7 +768,7 @@ impl Engine {
                     .evidence
                     .accessible
                     .iter()
-                    .filter(|a| aged_out(now, a.read_at, max))
+                    .filter(|a| expires_within(now, a.read_at, horizon, max))
                     .filter_map(|a| a.element.control.bbox.clip(bounds))
                     .collect();
                 (gaps, expired)
@@ -760,21 +778,37 @@ impl Engine {
     }
 
     /// Algorithm 1 against the committed base, the pending tiles and the last evidence.
-    fn plan(&self, frame: &BgraFrame) -> Result<RegionPlan, ToolError> {
+    ///
+    /// With [`Engine::set_plan_trace`] on, the plan comes with the numbers behind it. The plan
+    /// is the same either way.
+    fn plan(&self, frame: &BgraFrame) -> Result<(RegionPlan, Option<PlanTrace>), ToolError> {
         let previous = self.store.published();
         let supports = previous.map(|p| p.evidence.supports()).unwrap_or_default();
         let relations = previous.map_or(&[][..], |p| &p.relations[..]);
-        plan_regions(
-            self.store.base(),
-            frame,
-            self.store.pending_dirty(),
-            Evidence {
-                supports: &supports,
-                relations,
-            },
-            &self.config.plan,
-        )
-        .map_err(|_| {
+        let evidence = Evidence {
+            supports: &supports,
+            relations,
+        };
+        let planned = if self.trace_plan {
+            plan_regions_traced(
+                self.store.base(),
+                frame,
+                self.store.pending_dirty(),
+                evidence,
+                &self.config.plan,
+            )
+            .map(|(plan, trace)| (plan, Some(trace)))
+        } else {
+            plan_regions(
+                self.store.base(),
+                frame,
+                self.store.pending_dirty(),
+                evidence,
+                &self.config.plan,
+            )
+            .map(|plan| (plan, None))
+        };
+        planned.map_err(|_| {
             ToolError::new(
                 ErrorCode::UnsupportedGeometry,
                 "the frame cannot be planned with the configured tiles",

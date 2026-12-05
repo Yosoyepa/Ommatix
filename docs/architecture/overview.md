@@ -1,6 +1,6 @@
 # Architecture overview
 
-🇪🇸 [Versión en español](overview.es.md)
+[README](../../README.md) · [All documentation](../README.md) · [Diagrams](../diagrams/README.md) · [Español](overview.es.md)
 
 This page summarises the design of the thesis and maps it onto the repository. The normative
 text is in Spanish in [`docs/thesis/`](../thesis/README.md): the SDD (chapter 02), the
@@ -37,7 +37,9 @@ MVP opens no network port; MCP runs over stdio. See [context](../diagrams/contex
 
 ## Components
 
-The SDD defines twelve components ([diagram](../diagrams/components.md)).
+The SDD defines twelve components that the executable runs ([diagram](../diagrams/components.md)),
+and a thirteenth, the broker of the proposed ADR-0039, which the executable runs only behind the
+pipe switch of the proposed ADR-0043 (see [Where the code is today](#where-the-code-is-today)).
 [ADR-0014](../adr/0014-hexagonal-crate-layout.md) places them in crates:
 
 | Component | Responsibility | Contract | Crate |
@@ -54,7 +56,6 @@ The SDD defines twelve components ([diagram](../diagrams/components.md)).
 | OS Actuator | Event injection and delivery count | ValidatedAction → DeliveryReceipt | `ommatix-adapter-input` |
 | Effect Verifier | Check an expected effect, or report uncertainty | Before and after → Verification | `ommatix-application`: re-capture after delivery (partial; S3) |
 | Telemetry | Metrics and audit without sensitive text | Events and spans | `get_engine_metrics` and stage timings in MCP `_meta` (partial; S3) |
-| Evidence tooling | Resources and 2 h soak (PERF-03), DPI 100/125/150 % (IT-07), install and rollback (REL-01) | Soak run three times (PERF-03: [S0 §12](../thesis/S0_RESULTADOS.md), without accessibility and on an earlier commit; [S0 §15](../thesis/S0_RESULTADOS.md), with UI Automation on `745caff`): the working set passes both times, the handle count rose by one in the second run, and that is accepted by scope for the MVP (RNF-06, [CHANGELOG 1.0.69](../thesis/CHANGELOG.md)); the queue has a structural bound since 17 October 2026 (decision 9). A third run, [S0 §18](../thesis/S0_RESULTADOS.md), with UI Automation on `1c46b87`, meets the working-set and queue criteria, but under the 15 October no-growth rule the handle count rises by one and fails; under the owner's handle rule of 17 October 2026 (decision 10: at most one +1 step after the warm-up, and a flat count over the last hour) it meets (one +1 step at minute 13, flat for the final 107 minutes). Box 4 of §6.7 is ticked by the architect as of 1.0.93 (the 17 October live round); box 7 stays unticked, with partial evidence (the handle rule of decision 10, and the observation identity checked against 1c46b87). DPI run on 15 October 2026 (IT-07: `met_all` at 100, 125 and 150 %, a live epoch change and a refusal at 175 %; [S4_SESIONES_PENDIENTES.md §C.1](../thesis/S4_SESIONES_PENDIENTES.md), CHANGELOG 1.0.73); install written, not run; the read-only `tools/perf/soak.py` and `tools/perf/dpi_probe.py` (no input, no `execute_action`) and the [install and rollback guide](../thesis/S4_INSTALACION_Y_REVERSION.md); what each supervised session needs is in [`S4_SESIONES_PENDIENTES.md`](../thesis/S4_SESIONES_PENDIENTES.md) | S4 (sessions with the owner) |
 
 The core reaches the outside world only through the ports `FrameCapturer`, `VisionDetector`,
 `TextRecognizer`, `AccessibilityProvider`, `OsActuator`, `Clock` and `PolicyStore`, so every adapter can be replaced by
@@ -136,7 +137,8 @@ unless the agent sets it to false, and even then the local consent and allowlist
   `rmcp`'s service loop has no size limit, closes the connection on early notifications, lets
   profiles mix and drops unparsable input silently
   ([ADR-0015](../adr/0015-mcp-transport-on-rmcp-wire-types.md)).
-- **Tools:** `observe_screen` (query, paging, no coordinates), `execute_action` (`click`,
+- **Tools:** `observe_screen` (query, paging, no coordinates; an optional `lease` that this
+  single-agent server accepts and ignores), `execute_action` (`click`,
   `type`, `scroll`) and `get_engine_metrics`, described with the dossier's schemas.
 - **Errors** carry a code (`STALE_SNAPSHOT`, `STALE_TARGET`, `AMBIGUOUS_TARGET`,
   `POLICY_DENIED`, `REQUEST_CONFLICT` and others), `retryable` and a `next_step` such as
@@ -151,7 +153,7 @@ unless the agent sets it to false, and even then the local consent and allowlist
 
 | Attribute | How it is addressed |
 |---|---|
-| Correctness | Each algorithm has invariants and planned tests (UT-01..43); a Python oracle (48 tests) is the differential reference |
+| Correctness | Each algorithm has invariants and planned tests (UT-01..75); a Python oracle (48 tests) is the differential reference |
 | Safety | Fail-closed gate, strict freshness, separate delivery and verification statuses, local stop |
 | Determinism | Ordered collections, explicit sorting, injected clock; run-dependent values stay out of the structured result |
 | Privacy | No screenshots or values in logs by default; screen data never raises permissions ([ADR-0012](../adr/0012-data-minimisation-and-evidence-traceability.md)) |
@@ -162,6 +164,12 @@ unless the agent sets it to false, and even then the local consent and allowlist
 
 Since S2b the running binary is the thesis engine. `serve` and `demo` build one `Engine`
 (`ommatix-application`) over the SDD ports and, for `serve`, the MCP adapter in front of it.
+Only on Windows, in a build with the `broker-pipe` feature and with `[mcp] transport = "pipe"`
+(proposed [ADR-0043](../adr/0043-local-named-pipe-transport-for-several-clients.md), off by default), `serve` hands the same ports to the
+broker of the proposed ADR-0039 instead, serves it over a local named pipe and nothing on stdio,
+and each agent's MCP host starts `ommatix attach`, which relays its stdio to that pipe; grants
+come from the operator's grants file (proposed ADR-0040). That path has not been validated with a
+second local user, an elevated process, a real MCP host or the MSVC toolchain.
 The bootstrap prototype's use cases, its ports (`FrameSource`, `ElementDetector`,
 `InputController`), its seven coordinate-based MCP tools and its acceptance suite (the
 `src/acceptance/features/` directory and `tests/acceptance.rs`) are retired. Of its domain
@@ -292,25 +300,33 @@ is engaged or cleared. A delivery receipt whose inserted events match the submit
 against the pre-delivery frame within a bounded settle window: the engine captures right
 after delivery and, while nothing changed, again every `[engine] verify_poll_ms` (50 ms) on
 its injected clock until `verify_timeout_ms` (500 ms; 0 is a single check) has elapsed. A
-change is `effect_observed`; none is `indeterminate`, and the input is never sent again; the other effects (focus, value, scroll) are reported `indeterminate`
+change is `effect_observed` (after `type` it is `input_delivered`, with `verified` false:
+the engine does not know how many characters arrived, [ADR-0044](../adr/0044-a-visual-change-does-not-verify-typed-text.md), proposed); none is `indeterminate`, and the input is never sent again; the other effects (focus, value, scroll) are reported `indeterminate`
 until they can be checked.
 Any delivery, whatever its outcome, spends the snapshot: the next action needs a new
 observation (`STALE_SNAPSHOT`), while journal replays still return the stored result.
 
-The MVP closes with the reduced scope that the owner decided on 15 October 2026 ([CHANGELOG 1.0.52](../thesis/CHANGELOG.md), [ADR-0023](../adr/0023-licence-and-reduced-mvp-scope.md)): RNF-05 is accepted by scope ([CHANGELOG 1.0.69](../thesis/CHANGELOG.md)): under the owner's reading of «incremental» as the scenario, its latency targets are met with the adaptive rule of [ADR-0030](../adr/0030-adaptive-full-or-regional-plan.md) (p95 137.6 ms with two regions, against 150 ms; [S0 §16](../thesis/S0_RESULTADOS.md)); the reduced S4 protocol replaces the 450 runs of EV-02 for this MVP; EV-01, EV-02, IT-07 and the REL-01 corpus move to the next cut. Six of the ten Definition of Done boxes of [chapter 06 §6.7](../thesis/06_PLAN_INTEGRACION_DOD_Y_ROADMAP.md) are ticked (1, 4, 5, 6, 8 and 9), each with its own evidence, as of the 1.0.93 reassessment ([CHANGELOG 1.0.93](../thesis/CHANGELOG.md)); the other four (2, 3, 7 and 10) stay open; scope acceptances tick no box, by the owner's strict rule. Since 1.0.53 the engine deletes its state and cache when the MCP session ends, and the optimised tile comparison is checked against a scalar reference on generated frames ([CHANGELOG 1.0.53](../thesis/CHANGELOG.md); SEC-07, BDD-39, UT-08). Deletion on demand, without ending the session, is required by [ADR-0028](../adr/0028-operator-purge-file.md) (accepted on 15 October 2026; off by default); it is implemented and ran live on 15 October 2026, together with the stop mid-sequence of SEC-02 ([CHANGELOG 1.0.74](../thesis/CHANGELOG.md), [S3 §9](../thesis/S3_CORRIDAS_SUPERVISADAS.md)). On `main` the five flows of the reduced protocol have ten of ten each (E2E-03 since 1.0.46). Re-evaluated on 1.0.69 against `origin/main` at `2c7c0b5` and again on 1.0.74 after the live regression round, box 10 of §6.7 lists what is still neither resolved nor accepted ([CHANGELOG 1.0.69](../thesis/CHANGELOG.md), [CHANGELOG 1.0.74](../thesis/CHANGELOG.md)).
+The MVP closes with the reduced scope that the owner decided on 15 October 2026 ([CHANGELOG 1.0.52](../thesis/CHANGELOG.md), [ADR-0023](../adr/0023-licence-and-reduced-mvp-scope.md)): RNF-05 is accepted by scope ([CHANGELOG 1.0.69](../thesis/CHANGELOG.md)):
+
+- **Scope.** under the owner's reading of «incremental» as the scenario, its latency targets are met with the adaptive rule of [ADR-0030](../adr/0030-adaptive-full-or-regional-plan.md) (p95 137.6 ms with two regions, against 150 ms; [S0 §16](../thesis/S0_RESULTADOS.md)); the reduced S4 protocol replaces the 450 runs of EV-02 for this MVP; EV-01, EV-02, IT-07 and the REL-01 corpus move to the next cut.
+- **Definition of Done.** Six of the ten Definition of Done boxes of [chapter 06 §6.7](../thesis/06_PLAN_INTEGRACION_DOD_Y_ROADMAP.md) are ticked (1, 4, 5, 6, 8 and 9), each with its own evidence, as of the 1.0.93 reassessment ([CHANGELOG 1.0.93](../thesis/CHANGELOG.md)); the other four (2, 3, 7 and 10) stay open; scope acceptances tick no box, by the owner's strict rule.
+- **Deletion.** Since 1.0.53 the engine deletes its state and cache when the MCP session ends, and the optimised tile comparison is checked against a scalar reference on generated frames ([CHANGELOG 1.0.53](../thesis/CHANGELOG.md); SEC-07, BDD-39, UT-08). Deletion on demand, without ending the session, is required by [ADR-0028](../adr/0028-operator-purge-file.md) (accepted on 15 October 2026; off by default); it is implemented and ran live on 15 October 2026, together with the stop mid-sequence of SEC-02 ([CHANGELOG 1.0.74](../thesis/CHANGELOG.md), [S3 §9](../thesis/S3_CORRIDAS_SUPERVISADAS.md)).
+- **Acceptance.** On `main` the five flows of the reduced protocol have ten of ten each (E2E-03 since 1.0.46). Re-evaluated on 1.0.69 against `origin/main` at `2c7c0b5` and again on 1.0.74 after the live regression round, box 10 of §6.7 lists what is still neither resolved nor accepted ([CHANGELOG 1.0.69](../thesis/CHANGELOG.md), [CHANGELOG 1.0.74](../thesis/CHANGELOG.md)).
 
 | Area | Thesis | Today | Completed in |
 |---|---|---|---|
 | Change detection, fusion, identity, snapshots | Algorithms 1, 2, 3B; transactional commit | Implemented in `ommatix-domain` and run by the `Engine` | S1–S2 (done) |
 | Icon cache | Algorithm 3A in the observation | Run by the `Engine` on icon candidates of the planned regions with the operator's curated prototypes; off without them; context configured, thresholds not calibrated | S3 (context), S4 (calibration) |
 | Perception | Detector and OCR on ONNX Runtime, roles from the S0 spike | By default, flat-colour region detector (roles `unknown`) and no OCR (`NullTextRecognizer`); the simulated desktops report ground truth. Opt-in adapters exist for `images`, `screen` and `dxgi`, but no model is selected: a fail-closed ONNX detector driven by a SHA-256-pinned manifest (feature `onnx`) and Windows OCR for one language (feature `winrt-ocr`). The supervised and reduced S4 runs select `icon_detect_v3` on DirectML and Windows OCR (es-ES) through the operator's `[models]` section | S0 (models), S3 |
-| Agent contract | Ommatix 1.0 over MCP 2026-07-28; 2025-11-25 opt-in | Implemented (CT-01..10); driven live by the minimal clients `tools/s3/mcp_driver.py` and `tools/s4/e2e_driver.py` (the reduced S4 protocol, with ten of ten scored runs in each of E2E-01, E2E-02, S4R-02 and S4R-03 and three of ten in E2E-03, [S4 report](../thesis/S4_ACEPTACION_REDUCIDA.md)), not yet by a third-party client | S0/S3 for the client |
+| Agent contract | Ommatix 1.0 over MCP 2026-07-28; 2025-11-25 opt-in | Implemented (CT-01..10; CT-11 and CT-13 add the optional `lease` argument, which this server accepts and ignores, and CT-12 the broker's `_meta`, which the executable never emits); driven live by the minimal clients `tools/s3/mcp_driver.py` and `tools/s4/e2e_driver.py` (the reduced S4 protocol, with ten of ten scored runs in each of E2E-01, E2E-02, E2E-03, S4R-02 and S4R-03, [S4 report](../thesis/S4_ACEPTACION_REDUCIDA.md)) and, in AG-02, by Claude Code through the experiment's proxy ([chapter 09 §9.11](../thesis/09_EVALUACION_EXPERIMENTAL.md)) | S0/S3 for the client |
 | Action gate | Freshness, policy, allowlist, focus, stop | Snapshot freshness (also re-checked by a capture before delivery), policy and the allowlist against the foreground application `SendInput` attests, all checked again right before delivery; the operator's stop file (`[safety] stop_file`) and, optionally, the operator's scope on windows (ADR-0020, accepted: window classes and a pinned window, checked on the foreground window and the window under the point); the actuator also checks the process under the target point, integrity level and held modifiers, and for `type` keyboard focus after the focusing click. Run under supervision on `notepad.exe` ([S3 runs](../thesis/S3_CORRIDAS_SUPERVISADAS.md)): the stop file, the freshness check and the policy refused live clicks without sending anything; a change of foreground application could not be provoked (SEC-02, SEC-05 in part) | S3 (supervised runs) |
 | Effect verification | Focus, value, scroll and visual postconditions | Visual change only, re-captured within a bounded settle window (`verify_timeout_ms`, `verify_poll_ms`); added after the S3 runs, where a single capture right after delivery never saw the effect (4 of 4 `indeterminate`); confirmed live in the second run (2 of 2 clicks `effect_observed`; with a 0 ms window, `indeterminate` and no retry: IT-04 in part) | S3 |
 | Telemetry | Metrics and audit without sensitive text | `get_engine_metrics`; stage timings in `_meta` | S3 |
-| Platform | Windows 11 x64: DXGI and `SendInput` | DXGI capture and `SendInput` input behind the `dxgi` and `sendinput` features (ADR-0016), built and tested in CI on Windows run in part under supervision ([S3 runs](../thesis/S3_CORRIDAS_SUPERVISADAS.md): IT-01, IT-03 and IT-04, eight real clicks on `notepad.exe` over two runs; the first DXGI frame shows the desktop live; IT-07 moved to the next cut and was then run on 15 October 2026: DPI 100/125/150 %, live epoch change, refusal at 175 %, one monitor and no live action off 100 %) and in the reduced S4 protocol (E2E-01, E2E-02, S4R-02 and S4R-03 with ten of ten scored runs each, E2E-03 with three of ten; `SendInput` attests a hosted UWP app, not `ApplicationFrameHost.exe`); simulated and fixture desktops for tests; interim `xcap` and `enigo` behind `screen` and `native-input` | S3 (supervised runs) |
+| Several agents | One engine shared by several agents under an input lease and per-client grants (proposed [ADR-0039](../adr/0039-several-agents-through-one-engine-with-an-input-lease.md) and [ADR-0040](../adr/0040-task-scoped-grants-narrower-than-the-local-policy.md)) | A broker in `ommatix-adapter-mcp`, served by the executable over a local named pipe (proposed [ADR-0043](../adr/0043-local-named-pipe-transport-for-several-clients.md)) only on Windows, in a build with `broker-pipe` and with `[mcp] transport = "pipe"`, each agent through `ommatix attach`; not validated with a second local user, an elevated process, a real MCP host or MSVC; by default one agent over stdio | Behind a build feature and a switch, both off by default |
+| Evidence tooling | Resources and 2 h soak (PERF-03), DPI 100/125/150 % (IT-07), install and rollback (REL-01) | Soak run four full times (plus smoke run R0) (PERF-03: [S0 §12](../thesis/S0_RESULTADOS.md), without accessibility and on an earlier commit; [S0 §15](../thesis/S0_RESULTADOS.md), with UI Automation on `745caff`): the working set passes both times, the handle count rose by one in the second run, and that is accepted by scope for the MVP (RNF-06, [CHANGELOG 1.0.69](../thesis/CHANGELOG.md)); the queue has a structural bound since 17 October 2026 (decision 9). A third run, [S0 §18](../thesis/S0_RESULTADOS.md), with UI Automation on `1c46b87`, meets the working-set and queue criteria, but under the 15 October no-growth rule the handle count rises by one and fails; under the owner's handle rule of 17 October 2026 (decision 10: at most one +1 step after the warm-up, and a flat count over the last hour) it meets (one +1 step at minute 13, flat for the final 107 minutes). Box 4 of §6.7 is ticked by the architect as of 1.0.93 (the 17 October live round); box 7 stays unticked, with partial evidence (the handle rule of decision 10, and the observation identity checked against 1c46b87). In a fourth 120-minute run, [S0 §19.6](../thesis/S0_RESULTADOS.md) (R1, with the active icon cache on 6273145; R0 stopped at 4.6 min), R1 met every criterion except handle criterion C2, and R2 and R3 have not run. DPI run on 15 October 2026 (IT-07: `met_all` at 100, 125 and 150 %, a live epoch change and a refusal at 175 %; [S4_SESIONES_PENDIENTES.md §C.1](../thesis/S4_SESIONES_PENDIENTES.md), CHANGELOG 1.0.73); install run once on a clean machine (REL-01 session A, a VM, 20 October 2026: 30 PASS, 7 FAIL, 2 SKIP; not a clean pass, [CHANGELOG 1.0.114](../thesis/CHANGELOG.md)); the read-only `tools/perf/soak.py` and `tools/perf/dpi_probe.py` (no input, no `execute_action`) and the [install and rollback guide](../thesis/S4_INSTALACION_Y_REVERSION.md); what each supervised session needs is in [`S4_SESIONES_PENDIENTES.md`](../thesis/S4_SESIONES_PENDIENTES.md) | S4 (sessions with the owner) |
+| Platform | Windows 11 x64: DXGI and `SendInput` | DXGI capture and `SendInput` input behind the `dxgi` and `sendinput` features (ADR-0016), built and tested in CI on Windows run in part under supervision ([S3 runs](../thesis/S3_CORRIDAS_SUPERVISADAS.md): IT-01, IT-03 and IT-04, eight real clicks on `notepad.exe` over two runs; the first DXGI frame shows the desktop live; IT-07 moved to the next cut and was then run on 15 October 2026: DPI 100/125/150 %, live epoch change, refusal at 175 %, one monitor and no live action off 100 %) and in the reduced S4 protocol (E2E-01, E2E-02, E2E-03, S4R-02 and S4R-03 with ten of ten scored runs each; `SendInput` attests a hosted UWP app, not `ApplicationFrameHost.exe`); simulated and fixture desktops for tests; interim `xcap` and `enigo` behind `screen` and `native-input` | S3 (supervised runs) |
 
-The thesis scenarios (BDD-01..37) stay in [`docs/thesis/features/`](../thesis/features),
+The thesis scenarios (BDD-01..72, 74, 77..80) stay in [`docs/thesis/features/`](../thesis/features),
 where the dossier's traceability matrix expects them; `src/acceptance/tests/thesis.rs` runs
 all of them: BDD-01..10 and BDD-13..21 on the domain core, BDD-11, 12 and 22..27 through
 the engine and the MCP adapter over the simulated and fixture desktops, and BDD-28..32
@@ -325,7 +341,8 @@ target element by the engine, BDD-34 and BDD-35) runs over doubles of the actuat
 the accessibility provider. Its live counterpart (six decoy runs on 15 October 2026, CHANGELOG 1.0.77) did not pass: UI Automation did not place the keyboard focus on the target field; see [S3 §10](../thesis/S3_CORRIDAS_SUPERVISADAS.md). The operator's scope on windows ([ADR-0020](../adr/0020-operator-scope-on-windows.md),
 accepted: window classes and a pinned window, so that `explorer.exe` can be allowed without the
 desktop and the taskbar) is BDD-36 and BDD-37, over the same actuator double; its Win32 half is
-only compiled and linted, not run live.
+only compiled and linted, not run live. The other scenarios are in the [traceability matrix](../thesis/matrices/gherkin_trazabilidad.csv) with their
+status: BDD-33, 38, 39, 53..62 and (proposed multi-agent broker and grants, ADR-0039, ADR-0040, ADR-0043) 63..72, 74 and 77..80 run through the contract over the S3 doubles, BDD-40 on the domain core and BDD-41..52 on the experimental candidate index.
 
 The tests that need no live input and no screen are Rust tests too (CHANGELOG 1.0.35): IT-06
 (`_meta` carries per-stage times as whole numbers and nothing from the screen; `ommatix serve`

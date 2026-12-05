@@ -7,8 +7,11 @@
   (Claude): the findings and the decisions taken on them are recorded in
   [the review of that day](../reviews/2026-11-24-adr-0039-0040-against-the-code.md), and the text
   was later brought in step with the code written for it. Acceptance is still the owner's. Its
-  policy-shaped part exists as code on local branches, unpublished and not wired into the
-  executable (see "What exists"); its other limits, the grants file and the tickets do not.
+  policy-shaped part, the grants file, the tickets, and a grant's delivery budget, term and action
+  kinds exist as code on branches that are not merged (see "What exists"); the executable serves
+  the broker only when built with the `broker-pipe` feature and configured with
+  `[mcp] transport = "pipe"` ([ADR-0043](0043-local-named-pipe-transport-for-several-clients.md)).
+  The region does not exist.
 
 ## Context
 
@@ -57,11 +60,17 @@ model cannot read it.
    when it satisfies both pins and both class lists; values are returned when both say so;
    actuation is enabled when both enable it. The operator's stop is not part of a grant and always
    wins.
-2. **A grant carries only limits:** the client it is bound to; a subset of the applications, with
-   optional window classes for each; an optional window pin; the kinds of action the client may
-   deliver; whether it may read values; a budget of delivered actions, where zero means it may only
-   observe; a term on the engine's clock; and an optional region of the frame outside which it has
-   no target.
+2. **A grant carries only limits.** It is bound to a client. Its limits are the allowed
+   applications, optional window classes and pin, permitted action kinds, access to field values, a
+   delivery budget counted as in decision 10, a term measured from admission, and an optional
+   region. A budget of zero bars live input. The action kinds are a closed set of contract names
+   (`click`, `type`, `scroll`). Omitting the list supplies no kinds limit in that file and leaves
+   any existing ceiling in place. An empty list makes the kinds ceiling empty when read. The broker
+   refuses requests new to the client's journal by kind under that ceiling, including dry runs.
+   The absence of a kinds ceiling permits every contract kind through the kind check, including a
+   kind added by a later contract. An operator who wants a closed set lists it. Adding a kind is a
+   contract change with its own decision about grants without a list. The region remains planned
+   (decision 12).
 3. **A grant is bound to a connection, not quoted by the agent.** A client attaches with a one-use
    ticket that the operator's side creates and the host passes to the `attach` mode of ADR-0039.
    The policy store lists the SHA-256 of each ticket next to its grant, so the engine only reads and
@@ -76,12 +85,13 @@ model cannot read it.
    on it (`src/acceptance/tests/repository.rs`, lines 288–295). The ticket never enters the
    model's context or a log. The handshake is part of
    [ADR-0043](0043-local-named-pipe-transport-for-several-clients.md), decision 9.
-4. **Tickets, budgets and terms are per engine process.** Because the engine writes nothing to the
-   store, that a ticket was spent, what a budget has left and when a term started are kept in the
-   engine's memory. After the engine process restarts, a ticket that the store still lists can
-   attach again, with a full budget and a new term. A restart is an operator's act; an operator who
-   does not want a ticket reused removes it from the store. A spent-list written by the engine
-   would be the first thing the engine writes to the store, and is not adopted.
+4. **Tickets, budgets and terms are per engine process.** The broker keeps the spent ticket hashes
+   in memory. For each connected client it keeps the count defined in decision 10, the admission
+   instant and the ceilings of its budget, term and action kinds. Disconnect deletes that client's ledger. After a process restart, a
+   new admission with a ticket the operator still lists gets a new ledger, a full budget and a term
+   measured from that admission. Removing the listing before restart denies that ticket its previous
+   grant. An unlisted ticket can still be admitted without a grant. The engine does not persist a
+   spent list.
 5. **Grants live in the policy store, which needs a new section and a new read path.** The
    operator, or an orchestrator's harness running with the operator's authority, writes grants as
    it writes the rest of the policy. "A change or a withdrawal takes effect at the next action, as
@@ -93,20 +103,39 @@ model cannot read it.
    gains no way to write a grant.
 6. **Where a grant is applied.** The policy-shaped part (applications, window classes, pin,
    actuation, values) is applied by a policy store that decorates the operator's store: the broker
-   sets the calling client's grant under the engine's lock for the length of the call, and every
-   read of the policy, the gate's, the last look's and the view's, then returns the meet. The rest
-   (the action kind, the budget, the term and the region) is checked in the engine, because the
-   region needs the target's box, which only the engine's registry knows. The policy-shaped part
-   is built this way on local branches: `Grant::narrow` and `Grant::meet`, and `GrantedPolicy`,
-   the decorating store, into which the broker installs the calling client's grant under its one
-   lock for the length of the call (see "What exists"). The other four limits are not built
-   (decision 12).
+   sets the calling client's grant under the broker's lock for the length of the call, and every
+   read of the policy, the gate's, the last look's and the view's, then returns the meet. The
+   broker reads the grant and evaluates its ceilings under the same lock, using the call's entry
+   instant. After normal lease settlement and the grant read, the following order applies to
+   dispatch. A request already in the client's journal goes to the engine first, without a kind,
+   term, budget or lease refusal from the broker; the engine replays it or reports
+   `REQUEST_CONFLICT`, so a replay answers what was answered when the request was first made, also
+   after its kind was narrowed. A new request whose kind the client's kinds ceiling does not
+   allow, a dry run or a live action, is refused next. A dry run of an allowed kind then goes to
+   the engine. A new live action is then refused for an ended term, a spent budget or absence of
+   the lease, in that order. The lock covers checking and debiting a new action, so two actions
+   cannot both spend a budget of one. The broker checks the action's one kind at entry to the
+   tool call. A kind refusal of a two-phase `type` happens before its focus click. The
+   kind-refusal branch does not spend the published snapshot. Normal lease settlement runs first,
+   and a lease transfer can already have spent the snapshot before the kind refusal. The region is
+   to be checked in the engine, because the region needs the
+   target's box, which only the engine's registry knows. The policy-shaped part is built this way:
+   `Grant::narrow` and `Grant::meet`, and `GrantedPolicy`, the decorating store, into which the
+   broker installs the calling client's grant under its one lock for the length of the call; the
+   budget, the term and the action kinds are built in the broker, with `GrantLedger` (see "What
+   exists"). The region is not built (decision 12).
 7. **Fail closed, for every client.** With the broker on, a client without a valid grant (none, an
    ended term, a withdrawn grant) may observe without values and may deliver nothing. This holds for
    a single client too: the transparency of ADR-0039 covers the lease only. With the broker off
    nothing changes. As built, such a client is served under the default grant, which allows no
    application, no live input and no values: installing no grant installs that one, never the
-   operator's policy unchanged.
+   operator's policy unchanged. The broker uses the instant sampled at the entry of each tool call.
+   The term ends when that instant reaches or passes admission plus the term. An unrepresentable sum
+   is treated as an ended term. The broker does not recheck the term during an admitted action,
+   including between the two phases of `type`. Crossing the end does not interrupt the action. After
+   expiry a client observes without values, can still dry-run an action of a kind its kinds
+   ceiling allows, replay a known request, read metrics, and ask for, hold or leave the lease. The broker refuses new live actions. A spent budget removes
+   live input and leaves the other permissions subject to the grant and the operator's policy.
 8. **What is observed is not filtered by application.** A grant filters the values (both the policy
    and the grant must allow them) and, when it has a region, leaves out of the client's page every
    element that is not inside the region. It does not filter elements by application: an element
@@ -114,33 +143,44 @@ model cannot read it.
    act on. Nothing is lost against the present state, whose policy does not scope observation by
    application either; adding window evidence to elements would be a change of the dossier and
    needs its own decision. The page and its cursor are built per client.
-9. **A refusal names the limit, not the screen.** A grant limit refuses with `POLICY_DENIED`, as the
-   policy's own refusals do today (`act.rs`, lines 116–132), and the message names which limit
-   applied without quoting the screen or the agent.
-10. **What spends a budget.** A grant's delivery budget is spent by every action whose result the
-    journal keeps for the session as possible input: a result that reports delivered input
-    (`input_delivered`, `effect_observed`) or an `indeterminate` one
-    (`src/application/src/engine/journal.rs`, lines 22–25). An attempt whose effect is unknown may
-    have reached the desktop, so it counts: that fails closed. A two-phase `type`
-    ([ADR-0018](0018-two-phase-type-with-element-level-focus-confirmation.md)) is one action and
-    counts once, whether its keys were sent or only its click. A request, a dry run and a refusal
-    spend nothing. The count is on the research record with the lease number of ADR-0039. This is
-    the counting [ADR-0034](0034-propose-fail-closed-retained-state-budgets.md) asks any budget to
-    define.
-11. **What restores a budget: only a new ticket.** A grant's spent budget lasts as long as the
-    engine process (decision 4) and belongs to the grant, identified by its ticket's hash. An
-    operator's purge ([ADR-0028](0028-operator-purge-file.md)) deletes perception state and the
-    journal and does not restore a budget; reading the grants file again, changed or not, does not
-    restore it either. A grant issued again under a new ticket starts a new budget. A count of
-    deliveries is not screen data, so a purge has no reason to delete it, and restoring authority
-    as a side effect of deleting data would fail open; issuing a new ticket is the operator's
-    explicit act.
-12. **A grant's other limits come later, in a unit of their own.** The kinds of action, the
-    delivery budget of decisions 10 and 11, the term and the region are added after the broker,
-    on their own, because the broker and the engine must each check some of them and they are
-    better reviewed alone than inside the broker. Until then a grant cannot express them, so
-    nothing claims to enforce them: a client holds what its grant allows within the policy for as
-    long as its connection lasts, with no budget, no term and no region.
+9. **The broker's refusal names the limit.** The messages for a kind the grant does not allow, an
+   ended term and a spent budget are static English text with `POLICY_DENIED` and quote neither the
+   screen nor the agent. The kinds message names the limit and omits the requested kind, any list
+   and any count. The protocol does not enumerate the allowed kinds. The outcomes of new requests
+   let the client infer information about its own kinds ceiling. If a
+   new live request reaches the engine's gate and the effective policy refuses it, the reply uses
+   the engine's existing policy text. This also applies when the grant was withdrawn and the
+   request reaches the gate. A withdrawn grant can still receive the broker's kind, term, budget or
+   lease refusal first.
+10. **What spends a budget.** One unit is charged for a new live action sent to the engine after the
+    broker's kind, term, budget and lease checks if its result reports delivered input or is
+    `indeterminate`, even with `delivered = false`. The journal and ledger use the same predicate,
+    `ActionResult::reported_input`. A two-phase `type`
+    ([ADR-0018](0018-two-phase-type-with-element-level-focus-confirmation.md)) counts once, whether
+    it sends its keys or only its click. Dry runs, replays, `REQUEST_CONFLICT` and broker or engine
+    refusals spend nothing. The count is available per client through `BrokerState::spent` for
+    tests. It stays off the wire and out of the research record.
+11. **What restores a budget within one broker process.** A new ticket gives the client a new
+    ledger. A spent ticket cannot admit another client in the same broker. A purge, reload or
+    withdrawal preserves a connected client's accumulated count and ceilings. The ceilings of the
+    budget, the term and the action kinds are the meet of every grant read for that client; for the
+    action kinds the meet is the intersection. The first tool call that reads a smaller budget or
+    a shorter term lowers that ceiling. If the budget drops below the accumulated count, that
+    client cannot deliver more under the new ceiling. Reading a larger budget, a longer term or a
+    wider kinds set cannot raise the corresponding ceiling. A read without a grant keeps all three
+    ceilings. A new listing can lower any ceiling on the first call that reads it and never
+    restores the count. A withdrawn or expired grant keeps its kinds ceiling, which still limits dry
+    runs. This makes the action kinds unlike the policy-shaped limits (applications, window
+    classes, pin, values, actuation), which decision 5 lets an edit change in both directions at
+    the next action: a kinds limit that an ended term or a withdrawal removed would widen what a dry
+    run answers, and the region, once it is built, is to be kept after a withdrawal for the same
+    reason. More kinds for a connected agent need a new ticket. A process restart follows decision
+    4.
+12. **A grant's remaining limit comes later, in a unit of its own.** The region is added on its
+    own, because the engine must check it and it is better reviewed alone. Until then a grant
+    cannot express it, and the grants file refuses its keys, so nothing claims to enforce it. The
+    delivery budget of decisions 10 and 11, the term and the action kinds are built; the action
+    kinds were added in a unit of their own and are checked in the broker.
 
 Deferred: delegation from inside the contract (an orchestrator model that issues grants through a
 tool). It would need a control tool and a change of chapter 07; the harness on the operator's side
@@ -165,6 +205,9 @@ ADR-0043.
   it needs window evidence on every element, which is a dossier change.
 - **A spent-list of tickets in the store:** it survives a restart, and it makes the engine write to
   the operator's store for the first time.
+- **Replace the kinds ceiling with the currently read grant:** an orchestrator's harness
+  could then widen a running agent's kinds by editing the file, and a withdrawn or expired grant
+  would lift its kinds limit for dry runs; the kinds are kept as a ceiling instead (decision 11).
 - **Applying the whole grant in a check before the engine:** the region needs the target's box,
   which, like the target's role, comes from the engine's registry, and only the engine has it. The
   action kind comes from the request and could be checked anywhere; the region could not.
@@ -192,22 +235,24 @@ ADR-0043.
 ## Required validation
 
 Planned tests, on the simulated desktop with a fake clock and fixed seeds. Those of the
-policy-shaped part now exist on local branches; "What exists" below says which, and under which
+policy-shaped part, the budget, the term and the action kinds now exist on local branches; "What exists" below says which, and under which
 identifiers, which are named there because this branch's matrix does not have them yet. The rest
 are still only planned.
 
 - On generated policies, grants and actions: whatever the meet permits, the policy permits; the meet
   is the same in either order; narrowing twice equals narrowing by both.
-- A client without a grant delivers no input event, a single client included. A client whose grant
-  excludes the target's application, window, action kind or region delivers none either, each
-  refused with `POLICY_DENIED` and a message naming its limit.
-- The budget is never exceeded on generated sequences; a delivered or `indeterminate` result spends
-  one, a two-phase `type` spends one whether or not its keys were sent, and a dry run or a refusal
-  spends nothing.
+- A client without a grant delivers no input event. An application or window limit can prevent
+  live input at the engine gate. The broker refuses a request new to the client's journal if its
+  kind is outside the ceiling, including a dry run. The region check remains planned.
+- For generated actions, check admission and debit against the budget in force at entry to that
+  call. An admitted new live result that reports delivery or is `indeterminate` spends one unit.
+  The same predicate counts an admitted two-phase `type` once for the whole result, including a
+  result that only reports the focus click. Dry runs and refusals do not debit the budget.
 - An operator's purge and a reload of the grants file leave a spent budget spent; the same grant
   under a new ticket starts a new budget.
-- A grant that ends or is withdrawn refuses the next action; the stop refuses it whatever the grant.
-  A grants file that is missing or malformed grants nothing.
+- A client with an ended term or a withdrawn grant delivers no new live input. A new simulated
+  request of a kind its ceiling allows can still reach the engine. A withdrawn, missing or
+  malformed grants file supplies no grant. The operator stop prevents new live input.
 - A ticket attaches once in one engine process; a second use is refused. After a restart of the
   process the ticket attaches again, as decision 4 states.
 - An observation never contains an element outside the client's region, and never a value the
@@ -220,10 +265,10 @@ are still only planned.
   both sides permit (`permits_meet_iff`), so no grant and no chain of grants permits what the policy
   refuses, and the meet is commutative, associative and idempotent.
 
-## What exists (2026-11-24)
+## What exists (2026-11-27)
 
-On local branches, unpublished and not wired into the executable (branches are named rather than
-commits, because their heads move):
+On branches that are not merged (branches are named rather than commits, because their heads
+move):
 
 - **`Grant`, its narrowing and its meet** (`feat/grant-meet`, `src/application/src/grant.rs`): a
   grant carries the applications, the window classes per application, an optional window pin,
@@ -238,19 +283,36 @@ commits, because their heads move):
 - **The broker** (`feat/broker`, `src/adapters/mcp/src/broker.rs`) installs the calling client's
   grant under its one lock for the length of each tool call; a client admitted without a grant is
   served under the default grant (decision 7).
+- **Tickets and the grants file** (`feat/transport-core` and `feat/broker-attach`): the ticket
+  handshake, spent set and `Broker::admit` in `broker.rs`. For each tool call by a ticket client the
+  broker asks `GrantsFile` for the grant under the ticket hash. The entire file is refused if it is
+  invalid. The executable serves this path over the optional pipe of ADR-0043.
+- **The delivery budget and the term** (`feat/grant-limits`): `Grant::delivery_budget` and
+  `Grant::term` with their meet, `GrantLedger` (`grant.rs`), the grants file's optional keys
+  `delivery_budget` and `term_ms`, and the broker's checks and refusals of decisions 6, 7, 9, 10
+  and 11.
+- **The action kinds** (`feat/grant-kinds`): `ActionKindName` and `ActionKind::name`
+  (`src/application/src/contract.rs`), `Grant::action_kinds` with its meet, the kinds ceiling of
+  `GrantLedger`, the grants file's optional key `action_kinds`, and the broker's refusal before the
+  dry-run path (decisions 2, 6, 9 and 11).
 
 Of Required validation: the three laws of the meet, and narrowing by generated grants, are unit
-tests of `grant.rs` on `feat/grant-meet`, with no identifier. On `feat/lease-on-the-wire`, IT-14
+tests of `grant.rs`; with the budget and the term they are UT-81, and the ledger is UT-93. IT-14
 (`src/adapters/mcp/tests/broker.rs`) covers a client without a grant, alone and with others
 (it observes without values and delivers nothing), a grant that leaves out the target's
-application (refused at the gate with `POLICY_DENIED`), and two clients with different
-permission to read values, each of which sees its own view of one snapshot. The rest is still only
-planned: the window, action-kind and region limits as refusals, the budget, the term, a withdrawn
-grant, the grants file, the ticket, the region filter on observations, and the meet in the formal
-model.
+application, and a grant whose window class or pin the window does not match (each refused at
+the gate with `POLICY_DENIED`), and two clients with different permission to read values, each of
+which sees its own view of one snapshot. IT-23 covers a withdrawn or changed grant, IT-24 and
+IT-25 the ticket, UT-76 the grants file (its two new keys and the refusal of the keys of the
+limits not built included). IT-37, IT-38 and IT-39 cover the budget and the term (generated
+sequences and real threads included), with the scenarios BDD-72, BDD-74 and BDD-77. UT-94 and
+UT-95 cover the meet of the action kinds and their ceiling in the ledger, UT-96 the closed
+vocabulary of kinds, and IT-40, IT-41 and IT-42 the kinds in the broker (the order of its
+refusals, replays, generated sequences and real threads included), with the scenarios BDD-78 to
+BDD-80. The rest is still only planned: the region limit as a refusal, the region filter on
+observations, and the meet in the formal model.
 
-What does not exist: the kinds of action, the budget, the term and the region (decision 12); the
-grants file and its reader (decision 5); tickets and their handshake (decision 3, ADR-0043).
+What does not exist: the region (decision 12); the count on the research record (decision 10).
 
 ## Reversibility
 
@@ -275,16 +337,24 @@ Cada agente recibe una concesión ligada a su conexión que sólo puede estrecha
 aplicaciones, ventana, tipos de acción, lectura de valores, un presupuesto de entregas, un plazo y,
 si se quiere, una región. Con el intermediario encendido rige para todo cliente, también uno solo:
 sin concesión válida se observa sin valores y no se entrega nada. Tiques, presupuestos y plazos
-valen por proceso del motor. Lo observado no se filtra por aplicación, porque los elementos no la
-llevan; se filtran los valores y la región. Las concesiones necesitan una sección y una lectura
-nueva del almacén de política; la parte con forma de política se aplica decorando ese almacén y el
-resto se comprueba en el motor. El presupuesto lo gasta toda acción entregada o indeterminada (un
-`type` en dos fases cuenta una vez); ni una purga ni una recarga lo restauran, sólo un tique nuevo.
-El tique llega a `attach` como ruta de un archivo, viaja en una primera línea del tubo y el
-intermediario de `adapter-mcp` calcula su SHA-256 (ADR-0043). Existen en ramas locales, sin
-conectar al ejecutable, `Grant` con su estrechamiento y su encuentro, el almacén que aplica la
-concesión bajo el cerrojo del motor y el intermediario, que sirve sin concesión válida bajo la
-concesión por defecto; los tipos de acción, el presupuesto, el plazo, la región, el archivo de
-concesiones y los tiques no existen y llegarán en una unidad propia. No queda ningún punto abierto
-en esta ADR.
+valen por proceso del motor.
+La observación filtra los valores según la concesión y la política. El filtro por región sigue
+pendiente y los elementos no se filtran por aplicación. La parte con forma de política se aplica
+decorando el almacén del operador. El intermediario comprueba el presupuesto, el plazo y los tipos
+de acción bajo su cerrojo con el instante de entrada de la llamada. El intermediario rechaza antes
+de simular una petición nueva cuyo tipo queda fuera del techo del cliente. Una petición que el diario
+del cliente ya conoce se reproduce si los argumentos coinciden o recibe `REQUEST_CONFLICT` si
+difieren. Omitir la clave no fija un límite de tipos en el archivo, incluido para un tipo que añada
+un contrato posterior. Una lista vacía deja un techo vacío al leerse. El plazo empieza en la admisión, termina al llegar
+a su fin y se trata como terminado si la suma no cabe. Alcanzar el fin no interrumpe ni vuelve a
+comprobar una acción ya admitida. Una acción en vivo nueva que llega al motor por esa vía gasta una
+unidad si el resultado informa de entrada entregada o es `indeterminate`. Un `type` en dos fases
+cuenta una vez. Un ensayo, una repetición, un conflicto de petición y un rechazo no gastan. Una
+purga, una recarga y una retirada conservan lo gastado. En el mismo proceso un tique nuevo inicia un
+libro nuevo. Tras reiniciar el intermediario, otra admisión con un tique que siga listado también
+inicia un libro nuevo. Mientras el cliente está conectado, una lectura puede bajar el presupuesto,
+el plazo o los tipos de acción y nunca subirlos. El intermediario calcula el SHA-256 del tique presentado por `attach`
+(ADR-0043). En las ramas sin fusionar existen `Grant`, su estrechamiento y encuentro, el
+intermediario, los tiques, el archivo de concesiones, el presupuesto, el plazo y los tipos de
+acción. La región sigue pendiente.
 Revisada el 2026-11-24 contra el código; la aceptación es del responsable.
