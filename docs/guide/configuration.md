@@ -47,7 +47,7 @@ template's values apply, which deny actuation and redact values. No CLI flag loo
   `applicationframehost.exe`); and values this build cannot
   honour: a `platform` other than `windows`, a `snapshot_policy` other than `strict`, a `profile` other than
   `2026-07-28` (the legacy profile is enabled with `legacy_enabled`), a `transport` other than
-  `stdio`, `allow_destructive = true`, `allow_screenshots_to_client = true`,
+  `stdio` or `pipe`, `pipe` on a build without `broker-pipe`, off Windows or with `legacy_enabled`, a `pipe_name` or `grants_file` without `pipe`, `allow_destructive = true`, `allow_screenshots_to_client = true`,
   `[models] detector_path`, `detector_sha256`, `ocr_path` or `ocr_sha256` (weights are
   declared in the model manifest), a half-configured or malformed detector pin (below),
   and `[cache] persist = true`.
@@ -103,7 +103,7 @@ The MCP server exposes three tools, with the dossier's JSON schemas:
 
 | Tool | Does |
 |---|---|
-| `observe_screen` | Observes the screen and returns a page of the new snapshot: `session_id`, `snapshot_id`, `geometry_epoch`, elements with `target_id`, `revision`, role, label and actionability, never coordinates; `query`, `limit` and a `cursor` bound to the snapshot |
+| `observe_screen` | Observes the screen and returns a page of the new snapshot: `session_id`, `snapshot_id`, `geometry_epoch`, elements with `target_id`, `revision`, role, label and actionability, never coordinates; `query`, `limit` and a `cursor` bound to the snapshot; an optional `lease` (`acquire` or `release`) is accepted and does nothing on this single-agent server |
 | `execute_action` | `click`, `type` or `scroll` on a `target_id` at an expected revision; dry run by default; returns `simulated`, `rejected`, `input_delivered`, `effect_observed` or `indeterminate` |
 | `get_engine_metrics` | Mode, observations, rejected and delivered actions, pending regions, whether models are loaded |
 
@@ -112,5 +112,29 @@ Domain errors come back as tool results with `isError: true`, a `code`, `retryab
 `io.ommatix/timings` and whether the accessibility evidence is complete under
 `io.ommatix/accessibility` (`observe_screen`), the stage timings of the action under
 `io.ommatix/action_timings` (`execute_action`).
+
+By default the executable serves one agent over stdio, and everything above is that path. A
+broker that lets several agents share one engine under an input lease and per-client grants
+exists in the MCP adapter, behind the proposed
+[ADR-0039](../adr/0039-several-agents-through-one-engine-with-an-input-lease.md) and
+[ADR-0040](../adr/0040-task-scoped-grants-narrower-than-the-local-policy.md). The executable
+serves it over a local named pipe (proposed [ADR-0043](../adr/0043-local-named-pipe-transport-for-several-clients.md))
+**only** on Windows, **only** in a build with `--features broker-pipe` and **only** with these
+keys, all off or empty by default:
+
+| Key | Meaning | Default |
+|---|---|---|
+| `[mcp] transport` | `stdio`, or `pipe`: `serve` runs the broker on the pipe and serves nothing on stdio; refused with `legacy_enabled` or `--legacy` | `stdio` |
+| `[mcp] pipe_name` | the pipe's name after `\\.\pipe\`, 1–128 ASCII letters, digits, `-`, `_`, `.`; empty: `ommatix-` and the user's name, lower-cased, without other characters (`serve` and `attach` derive it alike). One engine per name: another name allows another engine, and the default is not isolated per user or per session (pipe names are one namespace for the machine) | empty |
+| `[safety] grants_file` | The operator's file, with one `[[grant]]` per ticket hash. The broker reads it at each tool call for the ticket. A missing, invalid or non-regular file supplies no grant. Optional integers: `delivery_budget`, 0 to 4294967295 new live actions whose results report input, and `term_ms`, 0 to 9223372036854775807 milliseconds from admission. Optional list `action_kinds` of the exact names `click`, `type` and `scroll`: omission sets no kinds limit in that file; `[]` admits no new request by kind, including a dry run. An invalid form or name invalidates the entire file. An absent key sets no limit in the file. Each read can lower a connected client's ceilings, its action kinds included. The term is checked at a new live call's entry and does not interrupt an action already admitted. Keep the file on a local fixed disk. An open, metadata or handle-kind query, or read can block all clients for as long as the filesystem stalls. | empty: no ticket client has a grant |
+
+Each agent's MCP host then starts `ommatix attach --config <file> [--ticket-file <file>]`, which
+relays its stdio to the pipe and starts no engine. An agent without a valid grant observes
+without values and delivers nothing. This has not been validated with a second local user, an
+elevated process, a real MCP host or the MSVC toolchain; the steps, the grants file's form and
+the exit codes of `attach`, with the conditions of its exit, and of `serve` when the pipe's
+listener stops or the first instance of its name is refused with access denied (7; a name
+another process already holds is the usual cause), are in the
+[installation guide](../thesis/S4_INSTALACION_Y_REVERSION.md) §7.1.
 
 See [operator control](live-input.md) for stop, purge and window scope.
